@@ -13,7 +13,9 @@
 
 import { existsSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { join, resolve } from "node:path";
+import { fileURLToPath } from "node:url";
+import { sessionKey } from "./aether-transport.mjs";
 import { loadSignals } from "./claude-signals.mjs";
 import { depthFrom, keywords, mindFrom, readNewThoughts } from "./claude-thoughts.mjs";
 
@@ -120,7 +122,8 @@ async function run() {
     if (ws) {
       const thought = nextThought();
       if (thought || Date.now() - lastSent >= BEAT_MS) {
-        ws.send(JSON.stringify(thought ?? { heartbeat: true }));
+        const session = `local:${sessionKey(loadSignals()?.session)}`;
+        ws.send(JSON.stringify({ ...(thought ?? { heartbeat: true }), session }));
         lastSent = Date.now();
       }
     }
@@ -134,6 +137,8 @@ async function run() {
   shutdown(0);
 }
 
-if (process.argv.includes("--run")) {
+// Only when started as a script: claude-hook.mjs and aether-watch.mjs import this module.
+const invokedDirectly = process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.url);
+if (invokedDirectly && process.argv.includes("--run")) {
   run().catch(() => shutdown(0));
 }

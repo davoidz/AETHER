@@ -2,7 +2,11 @@
 //!
 //!   GET  /state   -> current presence payload
 //!   POST /state   -> {"state"?, "intensity"?, "amplitude"?, "theme"?, "label"?,
-//!                     "body"?, "gesture"?, "words"?}   (needs "state", "body" or "gesture")
+//!                     "body"?, "gesture"?, "words"?, "voices"?, "session"?}
+//!                    (needs "state", "body", "gesture" or "voices"; or {"heartbeat": true})
+//!
+//!   Sessions (v0.4): "session" names the Claude session an update comes from. One session
+//!   leads the body; other active sessions show as voices (see sessions.rs).
 //!
 //!   Body language (v0.2): "body" is an object of continuous posture dials that
 //!   persists until replaced (see docs/BODY-LANGUAGE.md); "gesture" is a one-shot
@@ -31,6 +35,11 @@ use std::{
     time::{Duration, Instant},
 };
 use tauri::{AppHandle, Emitter, Manager};
+
+use crate::sessions::{
+    compose, lead_holds, session_key, successor, SessionInfo, Sessions, DEFAULT_SESSION,
+    SESSION_FORGET,
+};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -177,9 +186,10 @@ pub struct Update {
     pub gesture: Option<String>,
     pub words: Option<Vec<String>>,
     pub voices: Option<Vec<serde_json::Value>>,
+    /// Which Claude session sent this (`local:<id>`, `cloud:<id>`); absent means `_`.
+    pub session: Option<String>,
     /// `{"heartbeat": true}` only refreshes the idle timer (any message does that too).
     #[serde(default)]
-    #[allow(dead_code)]
     pub heartbeat: bool,
 }
 
@@ -188,10 +198,80 @@ pub struct PresenceStore {
 }
 
 struct StoreInner {
+    /// What the webview shows: the lead session's presence, other sessions as voices.
     current: Presence,
+    /// Last update from the lead (drives the idle timeout).
     last_update: Instant,
     /// Set by context-menu presets: exempt from the idle timeout until the next API update.
     sticky: bool,
+    sessions: Sessions,
+    lead: String,
+}
+
+/// An update's fields after sanitizing, ready to apply to one session's presence.
+struct Parts {
+    state: Option<PresenceState>,
+    intensity: Option<f32>,
+    amplitude: Option<f32>,
+    theme: Option<String>,
+    label: Option<String>,
+    body: Option<serde_json::Value>,
+    gesture: Option<String>,
+    words: Option<Vec<String>>,
+    voices: Option<serde_json::Value>,
+}
+
+impl Parts {
+    fn from_update(u: Update) -> Self {
+        Self {
+            state: u.state,
+            intensity: u.intensity,
+            amplitude: u.amplitude,
+            theme: u.theme,
+            label: u.label,
+            body: u.body.and_then(sanitize_body),
+            gesture: u.gesture.and_then(sanitize_gesture),
+            words: u.words.and_then(sanitize_words),
+            voices: u.voices.map(sanitize_voices),
+        }
+    }
+
+    fn changes_anything(&self) -> bool {
+        self.state.is_some()
+            || self.intensity.is_some()
+            || self.amplitude.is_some()
+            || self.theme.is_some()
+            || self.label.is_some()
+            || self.body.is_some()
+            || self.gesture.is_some()
+            || self.words.is_some()
+            || self.voices.is_some()
+    }
+
+    /// The persistent fields; one-shot ones (amplitude, gesture, words) ride on the emitted copy.
+    fn apply_to(&self, p: &mut Presence) {
+        if let Some(st) = self.state {
+            if st != p.state && self.label.is_none() {
+                p.label.clear();
+            }
+            p.state = st;
+        }
+        if let Some(i) = self.intensity {
+            p.intensity = clamp01(i);
+        }
+        if let Some(t) = &self.theme {
+            p.theme = t.clone();
+        }
+        if let Some(l) = &self.label {
+            p.label = l.chars().take(120).collect();
+        }
+        if let Some(v) = &self.voices {
+            p.voices = v.clone();
+        }
+        if let Some(serde_json::Value::Object(new)) = &self.body {
+            merge_body(&mut p.body, new.clone());
+        }
+    }
 }
 
 impl PresenceStore {
@@ -201,6 +281,8 @@ impl PresenceStore {
                 current: Presence::default(),
                 last_update: Instant::now(),
                 sticky: false,
+                sessions: Sessions::new(),
+                lead: DEFAULT_SESSION.into(),
             }),
         }
     }
@@ -211,67 +293,78 @@ impl PresenceStore {
         p
     }
 
-    /// Merge an update. Returns the payload to emit (None for a bare heartbeat).
+    /// Merge an update into its session. Returns the payload to emit, or None when what
+    /// AETHER shows did not change (a bare heartbeat, or a background session's detail).
     pub fn apply(&self, u: Update, sticky: bool) -> Option<Presence> {
-        let mut s = self.inner.lock().unwrap();
-        s.last_update = Instant::now();
-        s.sticky = sticky;
-        let body = u.body.and_then(sanitize_body);
-        let gesture = u.gesture.and_then(sanitize_gesture);
-        let words = u.words.and_then(sanitize_words);
-        let voices = u.voices.map(sanitize_voices);
-        let changes_anything = u.state.is_some()
-            || u.intensity.is_some()
-            || u.amplitude.is_some()
-            || u.theme.is_some()
-            || u.label.is_some()
-            || body.is_some()
-            || gesture.is_some()
-            || words.is_some()
-            || voices.is_some();
-        if !changes_anything {
+        let key = session_key(u.session.as_deref());
+        let parts = Parts::from_update(u);
+        let mut guard = self.inner.lock().unwrap();
+        let s = &mut *guard;
+        let now = Instant::now();
+        let info = s.sessions.entry(key.clone()).or_insert_with(|| SessionInfo::new(now));
+        info.last = now;
+        if !parts.changes_anything() {
+            if key == s.lead {
+                s.last_update = now;
+            }
             return None;
         }
-        if let Some(st) = u.state {
-            if st != s.current.state && u.label.is_none() {
-                s.current.label.clear();
-            }
-            s.current.state = st;
+        parts.apply_to(&mut info.presence);
+        let poster_idle = info.presence.state == PresenceState::Idle;
+        // Presets (sticky) take over at once, and any update replaces a preset.
+        if sticky || s.sticky || key == s.lead || !lead_holds(&s.sessions, &s.lead, poster_idle) {
+            s.lead = key.clone();
         }
-        if let Some(i) = u.intensity {
-            s.current.intensity = clamp01(i);
+        let is_lead = s.lead == key;
+        if is_lead {
+            s.last_update = now;
+            s.sticky = sticky;
         }
-        if let Some(t) = u.theme {
-            s.current.theme = t;
-        }
-        if let Some(l) = u.label {
-            s.current.label = l.chars().take(120).collect();
-        }
-        if let Some(v) = voices {
-            s.current.voices = v;
-        }
-        if let Some(serde_json::Value::Object(new)) = body {
-            merge_body(&mut s.current.body, new);
+        let next = compose(&s.sessions, &s.lead);
+        let visible_change = next.state != s.current.state || next.voices != s.current.voices;
+        s.current = next;
+        if !is_lead && !visible_change {
+            return None;
         }
         let mut out = s.current.clone();
-        out.amplitude = u.amplitude.map(clamp01);
-        out.gesture = gesture;
-        out.words = words;
+        if is_lead {
+            out.amplitude = parts.amplitude.map(clamp01);
+            out.gesture = parts.gesture;
+            out.words = parts.words;
+        }
         Some(out)
     }
 
+    /// Idle watchdog: hands the body to another working session when the lead goes quiet or
+    /// idle, or reverts to idle; also drops voices of sessions that stopped posting.
     fn expire(&self, timeout: Duration) -> Option<Presence> {
-        let mut s = self.inner.lock().unwrap();
-        if s.sticky || s.current.state == PresenceState::Idle || s.last_update.elapsed() < timeout {
+        let mut guard = self.inner.lock().unwrap();
+        let s = &mut *guard;
+        let lead = s.lead.clone();
+        s.sessions.retain(|k, v| *k == lead || v.last.elapsed() < SESSION_FORGET);
+        let lead_idle = s.sessions.get(&s.lead).is_none_or(|l| l.presence.state == PresenceState::Idle);
+        let lead_quiet = s.last_update.elapsed() >= timeout;
+        if !s.sticky && (lead_idle || lead_quiet) {
+            if let Some(next) = successor(&s.sessions, &s.lead, timeout) {
+                s.lead = next;
+                s.last_update = Instant::now();
+            } else if !lead_quiet {
+                // idle already, nobody else working: nothing to do
+            } else if let Some(l) = s.sessions.get_mut(&s.lead) {
+                if l.presence.state != PresenceState::Idle {
+                    l.presence.state = PresenceState::Idle;
+                    l.presence.label.clear();
+                    l.presence.voices = serde_json::Value::Array(Vec::new());
+                    s.last_update = Instant::now();
+                }
+            }
+        }
+        let next = compose(&s.sessions, &s.lead);
+        if next.state == s.current.state && next.voices == s.current.voices && next.label == s.current.label {
             return None;
         }
-        s.current.state = PresenceState::Idle;
-        s.current.label.clear();
-        s.current.voices = serde_json::Value::Array(Vec::new());
-        s.last_update = Instant::now();
-        let mut out = s.current.clone();
-        out.amplitude = None;
-        Some(out)
+        s.current = next;
+        Some(s.current.clone())
     }
 }
 
@@ -287,7 +380,7 @@ pub fn emit(app: &AppHandle, p: &Presence) {
     let _ = app.emit("aether://state", p);
 }
 
-fn apply_and_emit(app: &AppHandle, u: Update) {
+pub fn apply_and_emit(app: &AppHandle, u: Update) {
     let store = app.state::<PresenceStore>();
     if let Some(p) = store.apply(u, false) {
         emit(app, &p);
@@ -301,7 +394,7 @@ async fn get_state(State(app): State<AppHandle>) -> Json<Presence> {
 }
 
 async fn post_state(State(app): State<AppHandle>, Json(u): Json<Update>) -> Response {
-    if u.state.is_none() && u.body.is_none() && u.gesture.is_none() && u.voices.is_none() {
+    if !u.heartbeat && u.state.is_none() && u.body.is_none() && u.gesture.is_none() && u.voices.is_none() {
         return (StatusCode::UNPROCESSABLE_ENTITY, Json(serde_json::json!({"error": "\"state\", \"body\", \"gesture\" or \"voices\" is required"})))
             .into_response();
     }
@@ -378,5 +471,102 @@ pub async fn run(app: AppHandle, port: u16, idle_timeout: Duration) {
     eprintln!("[aether] control server on http://127.0.0.1:{port} (ws: /ws)");
     if let Err(e) = axum::serve(listener, router).await {
         eprintln!("[aether] control server stopped: {e}");
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn upd(session: &str, state: PresenceState, mind: &str) -> Update {
+        Update {
+            session: Some(session.into()),
+            state: Some(state),
+            body: Some(serde_json::json!({ "mind": mind })),
+            ..Update::default()
+        }
+    }
+
+    fn age(store: &PresenceStore, session: &str, by: Duration) {
+        let mut s = store.inner.lock().unwrap();
+        let info = s.sessions.get_mut(session).unwrap();
+        info.last = info.last.checked_sub(by).unwrap();
+        if s.lead == session {
+            s.last_update = s.last_update.checked_sub(by).unwrap();
+        }
+    }
+
+    #[test]
+    fn a_second_session_becomes_a_voice_not_the_body() {
+        let store = PresenceStore::new();
+        store.apply(upd("local:a", PresenceState::Thinking, "deduce"), false).unwrap();
+        let out = store.apply(upd("cloud:b", PresenceState::Executing, "grow"), false).unwrap();
+        assert_eq!(out.state, PresenceState::Thinking, "the lead keeps the body");
+        assert_eq!(out.voices[0]["id"], "s:cloud:b");
+        assert_eq!(out.voices[0]["verb"], "grow");
+        assert!(out.gesture.is_none());
+    }
+
+    #[test]
+    fn a_background_update_that_changes_nothing_visible_is_not_emitted() {
+        let store = PresenceStore::new();
+        store.apply(upd("local:a", PresenceState::Thinking, "deduce"), false);
+        store.apply(upd("cloud:b", PresenceState::Executing, "grow"), false);
+        let same = Update { session: Some("cloud:b".into()), intensity: Some(0.9), ..Update::default() };
+        assert!(store.apply(same, false).is_none());
+    }
+
+    #[test]
+    fn a_quiet_lead_hands_over_to_the_next_poster() {
+        let store = PresenceStore::new();
+        store.apply(upd("local:a", PresenceState::Thinking, "deduce"), false);
+        age(&store, "local:a", Duration::from_secs(30));
+        let out = store.apply(upd("cloud:b", PresenceState::Executing, "grow"), false).unwrap();
+        assert_eq!(out.state, PresenceState::Executing);
+        assert_eq!(out.voices[0]["id"], "s:local:a", "the quiet session still shows as a voice");
+    }
+
+    #[test]
+    fn the_watchdog_promotes_a_working_session_then_idles() {
+        let store = PresenceStore::new();
+        store.apply(upd("local:a", PresenceState::Thinking, "deduce"), false);
+        store.apply(upd("cloud:b", PresenceState::Executing, "grow"), false);
+        age(&store, "local:a", Duration::from_secs(20));
+        let out = store.expire(Duration::from_secs(15)).unwrap();
+        assert_eq!(out.state, PresenceState::Executing, "cloud:b took over");
+        age(&store, "cloud:b", Duration::from_secs(20));
+        let out = store.expire(Duration::from_secs(15)).unwrap();
+        assert_eq!(out.state, PresenceState::Idle);
+    }
+
+    #[test]
+    fn an_idle_lead_hands_over_at_once_to_a_working_session() {
+        let store = PresenceStore::new();
+        store.apply(upd("cloud:a", PresenceState::Thinking, "deduce"), false);
+        store.apply(upd("local:b", PresenceState::Executing, "grow"), false);
+        let done = store.apply(upd("cloud:a", PresenceState::Idle, "rest"), false).unwrap();
+        assert_eq!(done.state, PresenceState::Idle);
+        let out = store.expire(Duration::from_secs(15)).unwrap();
+        assert_eq!(out.state, PresenceState::Executing, "local:b took over without waiting");
+    }
+
+    #[test]
+    fn heartbeats_refresh_without_emitting() {
+        let store = PresenceStore::new();
+        store.apply(upd("local:a", PresenceState::Thinking, "evolve"), false);
+        age(&store, "local:a", Duration::from_secs(20));
+        let beat = Update { session: Some("local:a".into()), heartbeat: true, ..Update::default() };
+        assert!(store.apply(beat, false).is_none());
+        assert!(store.expire(Duration::from_secs(15)).is_none(), "the heartbeat kept it alive");
+    }
+
+    #[test]
+    fn presets_take_over_and_any_update_replaces_them() {
+        let store = PresenceStore::new();
+        store.apply(upd("local:a", PresenceState::Thinking, "deduce"), false);
+        let preset = Update { state: Some(PresenceState::Speaking), ..Update::default() };
+        assert_eq!(store.apply(preset, true).unwrap().state, PresenceState::Speaking);
+        let out = store.apply(upd("cloud:b", PresenceState::Executing, "grow"), false).unwrap();
+        assert_eq!(out.state, PresenceState::Executing);
     }
 }

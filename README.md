@@ -76,6 +76,11 @@ toward shapes that twelve verbs describe: rest, hold, coalesce, explore, deduce,
 weave, evolve and scatter. Tool calls and reasoning choose the verb, and work running in parallel splits off
 as separate voices. See [docs/MOVEMENT-LANGUAGE.md](docs/MOVEMENT-LANGUAGE.md).
 
+**Every session (v0.4).** Cloud sessions, such as the cloud threads of a Claude project, reach AETHER
+through a small relay on Cloudflare's free plan. A watcher in the cloud container reads the session's
+transcript and publishes only derived signals; AETHER keeps one outbound connection to the relay. One
+session leads the body and the others orbit it as voices. See [docs/RELAY.md](docs/RELAY.md).
+
 If AETHER isn't running, the hook does nothing and always exits 0, so it never slows or breaks Claude.
 
 To enable it, add a hook entry per event to `~/.claude/settings.json` (merge with any hooks you have),

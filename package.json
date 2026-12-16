@@ -9,7 +9,7 @@
     "typecheck": "tsc --noEmit",
     "tauri": "tauri",
     "simulate": "node scripts/simulate.js",
-    "test:hooks": "node --test scripts/body-language.test.mjs"
+    "test:hooks": "node --test scripts/body-language.test.mjs scripts/relay-client.test.mjs"
   },
   "dependencies": {
     "@tauri-apps/api": "^2.13.0",
