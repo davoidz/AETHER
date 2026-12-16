@@ -100,3 +100,44 @@ test("depth grows with reasoning volume and time, capped at 1", () => {
   assert.ok(depthFrom(20_000, 600_000) > depthFrom(4000, 60_000));
   assert.equal(depthFrom(1e6, 1e9), 1);
 });
+
+// ---------------------------------------------------------------- v0.3 movement language
+import { mindFor, voicesFrom } from "./claude-signals.mjs";
+import { mindFrom } from "./claude-thoughts.mjs";
+
+test("open tool calls become voices, and leave when they finish", () => {
+  const at = (id, tool_name, tool_input = {}) => ({ hook_event_name: "PreToolUse", tool_use_id: id, tool_name, tool_input });
+  let s = emptySignals(0);
+  s = record(s, at("a", "Grep", { pattern: "x" }), 1);
+  s = record(s, at("b", "WebSearch", { query: "q" }), 2);
+  s = record(s, at("c", "Agent", { description: "d" }), 3);
+  assert.deepEqual(voicesFrom(s).map((v) => v.verb), ["probe", "explore", "lead"]);
+  assert.equal(voicesFrom(s)[2].delegated, true);
+  s = record(s, { hook_event_name: "PostToolUse", tool_use_id: "b", tool_name: "WebSearch" }, 4);
+  s = record(s, { hook_event_name: "PostToolUseFailure", tool_use_id: "a", tool_name: "Grep" }, 5);
+  assert.deepEqual(voicesFrom(s).map((v) => v.id), ["c"]);
+  assert.equal(record(s, { hook_event_name: "UserPromptSubmit" }, 6).open.length, 0);
+});
+
+test("writes grow, reads follow, and old open calls expire", () => {
+  let s = record(emptySignals(0), pre("Edit", { file_path: "/a.ts" }), 1);
+  assert.equal(voicesFrom(s)[0].verb, "grow");
+  s = record(s, pre("Read", { file_path: "/b.md" }), 2);
+  assert.equal(voicesFrom(s)[1].verb, "follow");
+  s = record(s, { hook_event_name: "PostToolUse", tool_name: "Edit", tool_input: { file_path: "/a.ts" } }, 3);
+  assert.deepEqual(voicesFrom(s).map((v) => v.verb), ["follow"]); // closed without an id
+  s = record(s, pre("Bash", { command: "x" }), 20 * 60 * 1000);
+  assert.deepEqual(voicesFrom(s).map((v) => v.verb), ["probe"]);
+});
+
+test("the mind's verb follows the event and the reasoning", () => {
+  assert.equal(mindFor("UserPromptSubmit"), "coalesce");
+  assert.equal(mindFor("PostToolUseFailure"), "scatter");
+  assert.equal(mindFor("Stop"), "rest");
+  assert.equal(mindFor("Notification"), "hold");
+  assert.equal(mindFor("PreToolUse"), null);
+  assert.equal(mindFrom("Should I use A or B? Either could work, or maybe a third option."), "deduce");
+  assert.equal(mindFrom("So the plan is settled, therefore I decided on A."), "coalesce");
+  assert.equal(mindFrom("Let me check the log and verify, then test it."), "probe");
+  assert.equal(mindFrom("Hmm."), "evolve");
+});

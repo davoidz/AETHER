@@ -71,6 +71,11 @@ worked out from the rhythm of recent tool calls, plus a gesture such as `scan` f
 The heartbeat tails the local transcript and sends a few key terms from each new thought, so you can watch
 what Claude is thinking about. The full vocabulary is in [docs/BODY-LANGUAGE.md](docs/BODY-LANGUAGE.md).
 
+**Movement language (v0.3).** The lattice is now a living flock (cohesion, alignment, separation) drawn
+toward shapes that twelve verbs describe: rest, hold, coalesce, explore, deduce, probe, follow, grow, lead,
+weave, evolve and scatter. Tool calls and reasoning choose the verb, and work running in parallel splits off
+as separate voices. See [docs/MOVEMENT-LANGUAGE.md](docs/MOVEMENT-LANGUAGE.md).
+
 If AETHER isn't running, the hook does nothing and always exits 0, so it never slows or breaks Claude.
 
 To enable it, add a hook entry per event to `~/.claude/settings.json` (merge with any hooks you have),

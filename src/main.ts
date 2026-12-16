@@ -1,5 +1,7 @@
 import { SceneManager } from "./engine/SceneManager";
 import { GESTURES, isGesture, parseBody } from "./engine/body";
+import type { Activity } from "./engine/motion/Flock";
+import { isVerb, VERBS } from "./engine/motion/verbs";
 import { ThoughtWords } from "./engine/ThoughtWords";
 import { isPresenceState, STATES, type StatePayload, type ThemeName } from "./types";
 
@@ -35,6 +37,7 @@ function applyPayload(p: StatePayload) {
   // v0.2: body / gesture / words may arrive with or without a state change
   if (p.body && typeof p.body === "object") engine.setTarget({ body: parseBody(p.body, engine.body) });
   if (isGesture(p.gesture)) engine.gesture(p.gesture);
+  if (Array.isArray(p.voices)) engine.setActivities(parseVoices(p.voices));
   if (Array.isArray(p.words)) thoughts.show(p.words.filter((w): w is string => typeof w === "string"));
   if (!isPresenceState(p.state)) return;
   const theme: ThemeName | undefined = p.theme === "monochrome" ? "monochrome" : p.theme ? "default" : undefined;
@@ -48,6 +51,19 @@ function applyPayload(p: StatePayload) {
     currentLabel = p.label;
     if (hovering) showLabel();
   }
+}
+
+function parseVoices(raw: unknown[]): Activity[] {
+  return raw
+    .filter((v): v is Record<string, unknown> => !!v && typeof v === "object")
+    .filter((v) => isVerb(v.verb))
+    .slice(0, 3)
+    .map((v, i) => ({
+      id: typeof v.id === "string" ? v.id.slice(0, 40) : `v${i}`,
+      verb: v.verb as Activity["verb"],
+      ...(typeof v.weight === "number" && Number.isFinite(v.weight) ? { weight: v.weight } : {}),
+      delegated: v.delegated === true,
+    }));
 }
 
 canvas.addEventListener("pointerenter", () => {
@@ -146,13 +162,23 @@ function initBrowserPreview() {
     engine.onFrame = (fps) => (devEl.textContent = `${engine.state} · ${fps.toFixed(0)} fps · keys 1–6`);
   }
   document.body.style.background = q.get("bg") ?? "";
-  // keys 1-6: states. q w e r t y u i: gestures. Body via ?body={"focus":0.9,...}
+  // keys 1-6: states. q w e r t y u i: gestures. a s d f g h j k l ; z x: mind verbs.
+  // v: add a side voice doing a random verb, c: clear voices. Body via ?body={"focus":0.9,...}
   const gestureKeys = "qwertyui";
+  const verbKeys = "asdfghjkl;zx";
+  let side: Activity[] = [];
   window.addEventListener("keydown", (e) => {
     const i = Number(e.key) - 1;
     if (i >= 0 && i < STATES.length) applyPayload({ state: STATES[i], label: STATES[i] });
     const g = gestureKeys.indexOf(e.key);
     if (g >= 0) applyPayload({ gesture: GESTURES[g], words: [GESTURES[g]] });
+    const m = verbKeys.indexOf(e.key);
+    if (m >= 0) applyPayload({ body: { mind: VERBS[m] }, words: [VERBS[m]] });
+    if (e.key === "v" || e.key === "c") {
+      const verb = VERBS[2 + Math.floor(Math.random() * 9)];
+      side = e.key === "c" ? [] : [...side, { id: `k${Date.now()}`, verb }].slice(-3);
+      applyPayload({ voices: side, words: e.key === "v" ? [`+${verb}`] : [] });
+    }
   });
   const body = q.get("body");
   if (body) {

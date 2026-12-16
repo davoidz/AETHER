@@ -58,6 +58,8 @@ pub struct Presence {
     /// One-shot gesture, only on the update that carried it.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub gesture: Option<String>,
+    /// v0.3: things being done at once, `[{id, verb, weight?, delegated?}]`; persists until replaced.
+    pub voices: serde_json::Value,
     /// Key terms to show once, only on the update that carried them.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub words: Option<Vec<String>>,
@@ -72,6 +74,7 @@ impl Default for Presence {
             theme: "default".into(),
             label: String::new(),
             body: serde_json::Value::Null,
+            voices: serde_json::Value::Array(Vec::new()),
             gesture: None,
             words: None,
         }
@@ -83,6 +86,35 @@ const KEY_MAX_LEN: usize = 24;
 const GESTURE_MAX_LEN: usize = 24;
 const WORDS_MAX: usize = 8;
 const WORD_MAX_LEN: usize = 32;
+const VOICES_MAX: usize = 3;
+
+/// Keep at most three well-formed voices: a short verb, an optional id, weight and flag.
+fn sanitize_voices(v: Vec<serde_json::Value>) -> serde_json::Value {
+    let clean: Vec<serde_json::Value> = v
+        .into_iter()
+        .filter_map(|item| {
+            let obj = item.as_object()?;
+            let verb = obj.get("verb")?.as_str()?;
+            if verb.is_empty() || verb.len() > 16 || !verb.chars().all(|c| c.is_ascii_lowercase()) {
+                return None;
+            }
+            let mut out = serde_json::Map::new();
+            out.insert("verb".into(), serde_json::json!(verb));
+            if let Some(id) = obj.get("id").and_then(|x| x.as_str()) {
+                out.insert("id".into(), serde_json::json!(id.chars().take(40).collect::<String>()));
+            }
+            if let Some(w) = obj.get("weight").and_then(|x| x.as_f64()).filter(|w| w.is_finite()) {
+                out.insert("weight".into(), serde_json::json!(w.clamp(0.0, 1.0)));
+            }
+            if obj.get("delegated").and_then(|x| x.as_bool()) == Some(true) {
+                out.insert("delegated".into(), serde_json::json!(true));
+            }
+            Some(serde_json::Value::Object(out))
+        })
+        .take(VOICES_MAX)
+        .collect();
+    serde_json::Value::Array(clean)
+}
 
 /// Keep only numeric / short-string body dials so a client can't push large blobs.
 fn sanitize_body(v: serde_json::Value) -> Option<serde_json::Value> {
@@ -144,6 +176,7 @@ pub struct Update {
     pub body: Option<serde_json::Value>,
     pub gesture: Option<String>,
     pub words: Option<Vec<String>>,
+    pub voices: Option<Vec<serde_json::Value>>,
     /// `{"heartbeat": true}` only refreshes the idle timer (any message does that too).
     #[serde(default)]
     #[allow(dead_code)]
@@ -186,6 +219,7 @@ impl PresenceStore {
         let body = u.body.and_then(sanitize_body);
         let gesture = u.gesture.and_then(sanitize_gesture);
         let words = u.words.and_then(sanitize_words);
+        let voices = u.voices.map(sanitize_voices);
         let changes_anything = u.state.is_some()
             || u.intensity.is_some()
             || u.amplitude.is_some()
@@ -193,7 +227,8 @@ impl PresenceStore {
             || u.label.is_some()
             || body.is_some()
             || gesture.is_some()
-            || words.is_some();
+            || words.is_some()
+            || voices.is_some();
         if !changes_anything {
             return None;
         }
@@ -212,6 +247,9 @@ impl PresenceStore {
         if let Some(l) = u.label {
             s.current.label = l.chars().take(120).collect();
         }
+        if let Some(v) = voices {
+            s.current.voices = v;
+        }
         if let Some(serde_json::Value::Object(new)) = body {
             merge_body(&mut s.current.body, new);
         }
@@ -229,6 +267,7 @@ impl PresenceStore {
         }
         s.current.state = PresenceState::Idle;
         s.current.label.clear();
+        s.current.voices = serde_json::Value::Array(Vec::new());
         s.last_update = Instant::now();
         let mut out = s.current.clone();
         out.amplitude = None;
@@ -262,8 +301,8 @@ async fn get_state(State(app): State<AppHandle>) -> Json<Presence> {
 }
 
 async fn post_state(State(app): State<AppHandle>, Json(u): Json<Update>) -> Response {
-    if u.state.is_none() && u.body.is_none() && u.gesture.is_none() {
-        return (StatusCode::UNPROCESSABLE_ENTITY, Json(serde_json::json!({"error": "\"state\", \"body\" or \"gesture\" is required"})))
+    if u.state.is_none() && u.body.is_none() && u.gesture.is_none() && u.voices.is_none() {
+        return (StatusCode::UNPROCESSABLE_ENTITY, Json(serde_json::json!({"error": "\"state\", \"body\", \"gesture\" or \"voices\" is required"})))
             .into_response();
     }
     apply_and_emit(&app, u);

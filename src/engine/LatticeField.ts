@@ -1,6 +1,7 @@
 import * as THREE from "three";
 import type { FieldParams } from "../types";
 import type { GestureFrame } from "./body";
+import { Flock, type Effort } from "./motion/Flock";
 import { edgeFragment, edgeVertex, nodeFragment, nodeVertex } from "./shaders";
 
 export const NODE_POOL = 1200;
@@ -42,7 +43,11 @@ export interface FrameInput {
   amplitude: number; // smoothed 0..1
   jitter: number; // error-entry jitter envelope 0..1
   gestures?: GestureFrame; // v0.2 one-shot motions
+  effort?: Effort; // v0.3 quality of movement
 }
+
+const STILL: Effort = { tempo: 0.3, tension: 0, confidence: 0.6, depth: 0.3 };
+const STREAK_LEN = 0.09; // seconds of travel each motion streak shows
 
 /**
  * The node lattice + topological filaments. Geometry is a fixed pool: a Fibonacci
@@ -67,6 +72,12 @@ export class LatticeField {
   private readonly polyR = new Float32Array(NODE_POOL);
 
   private readonly pos = new Float32Array(NODE_POOL * 3);
+  private readonly home = new Float32Array(NODE_POOL * 3); // where the state's shape puts each node
+  readonly flock: Flock;
+  private readonly streakGeo = new THREE.BufferGeometry();
+  private readonly streakPosAttr: THREE.BufferAttribute;
+  private readonly streakAlphaAttr: THREE.BufferAttribute;
+  readonly streakMaterial: THREE.ShaderMaterial;
   private readonly alpha = new Float32Array(NODE_POOL);
 
   private readonly edgeA: Uint16Array;
@@ -120,6 +131,8 @@ export class LatticeField {
       }
       this.polyR[i] = (ICOSA_INRADIUS_RATIO / maxDot) * 1.06;
     }
+
+    this.flock = new Flock(this.n, this.seed);
 
     // k-nearest candidate edges, computed once on base positions
     const pairs = new Set<number>();
@@ -244,7 +257,36 @@ export class LatticeField {
     lines.frustumCulled = false;
     lines.renderOrder = 1;
 
-    this.group.add(lines, points);
+    // motion streaks: one short trail per node, along its velocity (murmuration)
+    const sPos = new Float32Array(this.n * 6);
+    const sAl = new Float32Array(this.n * 2);
+    const sT = new Float32Array(this.n * 2);
+    const sPh = new Float32Array(this.n * 2);
+    for (let i = 0; i < this.n; i++) sT[i * 2 + 1] = 1;
+    this.streakPosAttr = new THREE.BufferAttribute(sPos, 3).setUsage(THREE.DynamicDrawUsage);
+    this.streakAlphaAttr = new THREE.BufferAttribute(sAl, 1).setUsage(THREE.DynamicDrawUsage);
+    this.streakGeo.setAttribute("position", this.streakPosAttr);
+    this.streakGeo.setAttribute("aAlpha", this.streakAlphaAttr);
+    this.streakGeo.setAttribute("aT", new THREE.BufferAttribute(sT, 1));
+    this.streakGeo.setAttribute("aPhase", new THREE.BufferAttribute(sPh, 1));
+    this.streakMaterial = new THREE.ShaderMaterial({
+      vertexShader: edgeVertex,
+      fragmentShader: edgeFragment,
+      uniforms: {
+        uColor: { value: new THREE.Color() },
+        uAccent: { value: new THREE.Color() },
+        uOpacity: { value: 1 },
+        uTime: uniforms.time,
+        uPulse: { value: 0 },
+        uPulseSpeed: { value: 1 },
+      },
+      ...premultipliedAdditive,
+    });
+    const streaks = new THREE.LineSegments(this.streakGeo, this.streakMaterial);
+    streaks.frustumCulled = false;
+    streaks.renderOrder = 1;
+
+    this.group.add(lines, streaks, points);
   }
 
   get edgeCount() {
@@ -253,7 +295,7 @@ export class LatticeField {
 
   private yaw = 0;
 
-  update({ p, time: t, amplitude: amp, jitter, gestures: g }: FrameInput, dt: number) {
+  update({ p, time: t, amplitude: amp, jitter, gestures: g, effort = STILL }: FrameInput, dt: number) {
     this.yaw += p.flow * dt;
     const cy = Math.cos(this.yaw), sy = Math.sin(this.yaw);
     const ct = Math.cos(TILT), st = Math.sin(TILT);
@@ -368,9 +410,9 @@ export class LatticeField {
         wz *= k;
       }
 
-      this.pos[i3] = wx;
-      this.pos[i3 + 1] = wy;
-      this.pos[i3 + 2] = wz;
+      this.home[i3] = wx;
+      this.home[i3 + 1] = wy;
+      this.home[i3 + 2] = wz;
 
       // activation: rank-ordered smooth fade so node count changes continuously
       const rk = this.rank[i];
@@ -385,6 +427,10 @@ export class LatticeField {
       if (sparkAmp > 0.001 && s > 0.8) glow += 2.5 * sparkAmp;
       this.alpha[i] = on * warn * glow;
     }
+    // v0.3: the shape above is only where each node is drawn to; the flock moves it there
+    this.flock.step(this.home, Math.max(1e-3, dt), t, p.radius, effort);
+    this.pos.set(this.flock.pos);
+    this.writeStreaks(p.radius);
     this.nodePosAttr.needsUpdate = true;
     this.nodeAlphaAttr.needsUpdate = true;
 
@@ -436,6 +482,32 @@ export class LatticeField {
     eu.uOpacity.value = p.edgeOpacity * p.opacity;
     eu.uPulse.value = p.pulse;
     eu.uPulseSpeed.value = p.pulseSpeed;
+    const su = this.streakMaterial.uniforms;
+    (su.uColor.value as THREE.Color).setRGB(p.color[0], p.color[1], p.color[2]);
+    (su.uAccent.value as THREE.Color).setRGB(p.accent[0], p.accent[1], p.accent[2]);
+    su.uOpacity.value = 0.55 * p.opacity;
+  }
+
+  private writeStreaks(radius: number) {
+    const sp = this.streakPosAttr.array as Float32Array;
+    const sa = this.streakAlphaAttr.array as Float32Array;
+    const v = this.flock.vel;
+    const inv = 1 / Math.max(0.2, radius);
+    for (let i = 0; i < this.n; i++) {
+      const i3 = i * 3, i6 = i * 6;
+      const vx = v[i3], vy = v[i3 + 1], vz = v[i3 + 2];
+      sp[i6] = this.pos[i3];
+      sp[i6 + 1] = this.pos[i3 + 1];
+      sp[i6 + 2] = this.pos[i3 + 2];
+      sp[i6 + 3] = this.pos[i3] - vx * STREAK_LEN;
+      sp[i6 + 4] = this.pos[i3 + 1] - vy * STREAK_LEN;
+      sp[i6 + 5] = this.pos[i3 + 2] - vz * STREAK_LEN;
+      const speed = Math.sqrt(vx * vx + vy * vy + vz * vz) * inv;
+      sa[i * 2] = this.alpha[i] * Math.min(1, speed * 1.4);
+      sa[i * 2 + 1] = 0;
+    }
+    this.streakPosAttr.needsUpdate = true;
+    this.streakAlphaAttr.needsUpdate = true;
   }
 
   dispose() {
@@ -443,5 +515,7 @@ export class LatticeField {
     this.edgeGeo.dispose();
     this.nodeMaterial.dispose();
     this.edgeMaterial.dispose();
+    this.streakGeo.dispose();
+    this.streakMaterial.dispose();
   }
 }

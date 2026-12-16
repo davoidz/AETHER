@@ -11,7 +11,7 @@ import { spawn } from "node:child_process";
 import { rmSync, statSync, writeFileSync } from "node:fs";
 import { fileURLToPath } from "node:url";
 import { BUSY_FILE, heartbeatRunning } from "./aether-heartbeat.mjs";
-import { bodyFrom, emptySignals, gestureFor, loadSignals, record, saveSignals } from "./claude-signals.mjs";
+import { bodyFrom, emptySignals, gestureFor, loadSignals, mindFor, record, saveSignals, voicesFrom } from "./claude-signals.mjs";
 
 const HEARTBEAT_SCRIPT = fileURLToPath(new URL("./aether-heartbeat.mjs", import.meta.url));
 const END_EVENTS = new Set(["Stop", "StopFailure", "SessionEnd"]);
@@ -144,8 +144,10 @@ function withBodyLanguage(payload, sends) {
   const body = END_EVENTS.has(event)
     ? REST_BODY
     : { ...bodyFrom(after), ...(event === "UserPromptSubmit" ? { depth: 0.2 } : {}) };
+  const mind = mindFor(event);
+  const voices = END_EVENTS.has(event) ? [] : voicesFrom(after);
   const [first, ...rest] = sends;
-  return [{ ...first, body, ...(gesture ? { gesture } : {}) }, ...rest];
+  return [{ ...first, body: mind ? { ...body, mind } : body, voices, ...(gesture ? { gesture } : {}) }, ...rest];
 }
 
 async function main() {
