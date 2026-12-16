@@ -132,10 +132,8 @@ fn on_menu(app: &AppHandle, event: MenuEvent) {
                     let update = Update {
                         state: Some(state),
                         intensity: Some(0.7),
-                        amplitude: None,
-                        theme: None,
                         label: Some(format!("preset · {name}")),
-                        heartbeat: false,
+                        ..Update::default()
                     };
                     if let Some(p) = app.state::<PresenceStore>().apply(update, true) {
                         server::emit(app, &p);

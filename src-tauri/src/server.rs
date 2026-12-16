@@ -1,7 +1,12 @@
 //! Local control API on 127.0.0.1:<port>
 //!
 //!   GET  /state   -> current presence payload
-//!   POST /state   -> {"state": "...", "intensity"?, "amplitude"?, "theme"?, "label"?}
+//!   POST /state   -> {"state"?, "intensity"?, "amplitude"?, "theme"?, "label"?,
+//!                     "body"?, "gesture"?, "words"?}   (needs "state", "body" or "gesture")
+//!
+//!   Body language (v0.2): "body" is an object of continuous posture dials that
+//!   persists until replaced (see docs/BODY-LANGUAGE.md); "gesture" is a one-shot
+//!   motion name; "words" are a few key terms to drift through the lattice once.
 //!   GET  /ws      -> WebSocket; same JSON per message (state may be omitted to stream
 //!                    amplitude only), or {"heartbeat": true} to hold the current state.
 //!   GET  /health  -> "ok"
@@ -48,6 +53,14 @@ pub struct Presence {
     pub amplitude: Option<f32>,
     pub theme: String,
     pub label: String,
+    /// Continuous posture dials; `null` until a client sends one.
+    pub body: serde_json::Value,
+    /// One-shot gesture, only on the update that carried it.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub gesture: Option<String>,
+    /// Key terms to show once, only on the update that carried them.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub words: Option<Vec<String>>,
 }
 
 impl Default for Presence {
@@ -58,17 +71,79 @@ impl Default for Presence {
             amplitude: None,
             theme: "default".into(),
             label: String::new(),
+            body: serde_json::Value::Null,
+            gesture: None,
+            words: None,
         }
     }
 }
 
-#[derive(Debug, Deserialize)]
+const BODY_MAX_KEYS: usize = 16;
+const KEY_MAX_LEN: usize = 24;
+const GESTURE_MAX_LEN: usize = 24;
+const WORDS_MAX: usize = 8;
+const WORD_MAX_LEN: usize = 32;
+
+/// Keep only numeric / short-string body dials so a client can't push large blobs.
+fn sanitize_body(v: serde_json::Value) -> Option<serde_json::Value> {
+    let obj = v.as_object()?;
+    let clean: serde_json::Map<String, serde_json::Value> = obj
+        .iter()
+        .filter(|(k, _)| k.len() <= KEY_MAX_LEN)
+        .filter_map(|(k, v)| match v {
+            serde_json::Value::Number(n) => n
+                .as_f64()
+                .filter(|f| f.is_finite())
+                .map(|f| (k.clone(), serde_json::json!(f.clamp(-100.0, 100.0)))),
+            serde_json::Value::String(s) if s.chars().count() <= KEY_MAX_LEN => {
+                Some((k.clone(), v.clone()))
+            }
+            _ => None,
+        })
+        .take(BODY_MAX_KEYS)
+        .collect();
+    Some(serde_json::Value::Object(clean))
+}
+
+/// Merge new dials into the stored body: senders may update a few dials at a time.
+fn merge_body(cur: &mut serde_json::Value, new: serde_json::Map<String, serde_json::Value>) {
+    if !cur.is_object() {
+        *cur = serde_json::Value::Object(serde_json::Map::new());
+    }
+    if let Some(obj) = cur.as_object_mut() {
+        for (k, v) in new {
+            if obj.contains_key(&k) || obj.len() < BODY_MAX_KEYS {
+                obj.insert(k, v);
+            }
+        }
+    }
+}
+
+fn sanitize_gesture(g: String) -> Option<String> {
+    let g: String = g.trim().chars().take(GESTURE_MAX_LEN).collect();
+    (!g.is_empty()).then_some(g)
+}
+
+fn sanitize_words(w: Vec<String>) -> Option<Vec<String>> {
+    let clean: Vec<String> = w
+        .into_iter()
+        .map(|s| s.trim().chars().take(WORD_MAX_LEN).collect::<String>())
+        .filter(|s| !s.is_empty())
+        .take(WORDS_MAX)
+        .collect();
+    (!clean.is_empty()).then_some(clean)
+}
+
+#[derive(Debug, Default, Deserialize)]
 pub struct Update {
     pub state: Option<PresenceState>,
     pub intensity: Option<f32>,
     pub amplitude: Option<f32>,
     pub theme: Option<String>,
     pub label: Option<String>,
+    pub body: Option<serde_json::Value>,
+    pub gesture: Option<String>,
+    pub words: Option<Vec<String>>,
     /// `{"heartbeat": true}` only refreshes the idle timer (any message does that too).
     #[serde(default)]
     #[allow(dead_code)]
@@ -108,11 +183,17 @@ impl PresenceStore {
         let mut s = self.inner.lock().unwrap();
         s.last_update = Instant::now();
         s.sticky = sticky;
+        let body = u.body.and_then(sanitize_body);
+        let gesture = u.gesture.and_then(sanitize_gesture);
+        let words = u.words.and_then(sanitize_words);
         let changes_anything = u.state.is_some()
             || u.intensity.is_some()
             || u.amplitude.is_some()
             || u.theme.is_some()
-            || u.label.is_some();
+            || u.label.is_some()
+            || body.is_some()
+            || gesture.is_some()
+            || words.is_some();
         if !changes_anything {
             return None;
         }
@@ -131,8 +212,13 @@ impl PresenceStore {
         if let Some(l) = u.label {
             s.current.label = l.chars().take(120).collect();
         }
+        if let Some(serde_json::Value::Object(new)) = body {
+            merge_body(&mut s.current.body, new);
+        }
         let mut out = s.current.clone();
         out.amplitude = u.amplitude.map(clamp01);
+        out.gesture = gesture;
+        out.words = words;
         Some(out)
     }
 
@@ -176,8 +262,8 @@ async fn get_state(State(app): State<AppHandle>) -> Json<Presence> {
 }
 
 async fn post_state(State(app): State<AppHandle>, Json(u): Json<Update>) -> Response {
-    if u.state.is_none() {
-        return (StatusCode::UNPROCESSABLE_ENTITY, Json(serde_json::json!({"error": "\"state\" is required"})))
+    if u.state.is_none() && u.body.is_none() && u.gesture.is_none() {
+        return (StatusCode::UNPROCESSABLE_ENTITY, Json(serde_json::json!({"error": "\"state\", \"body\" or \"gesture\" is required"})))
             .into_response();
     }
     apply_and_emit(&app, u);

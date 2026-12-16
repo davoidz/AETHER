@@ -8,7 +8,8 @@
     "build": "tsc --noEmit && vite build",
     "typecheck": "tsc --noEmit",
     "tauri": "tauri",
-    "simulate": "node scripts/simulate.js"
+    "simulate": "node scripts/simulate.js",
+    "test:hooks": "node --test scripts/body-language.test.mjs"
   },
   "dependencies": {
     "@tauri-apps/api": "^2.13.0",

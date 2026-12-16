@@ -8,9 +8,10 @@
 // PostToolUse, PostToolUseFailure, Notification, Stop, StopFailure, SessionEnd.
 
 import { spawn } from "node:child_process";
-import { rmSync, writeFileSync } from "node:fs";
+import { rmSync, statSync, writeFileSync } from "node:fs";
 import { fileURLToPath } from "node:url";
 import { BUSY_FILE, heartbeatRunning } from "./aether-heartbeat.mjs";
+import { bodyFrom, emptySignals, gestureFor, loadSignals, record, saveSignals } from "./claude-signals.mjs";
 
 const HEARTBEAT_SCRIPT = fileURLToPath(new URL("./aether-heartbeat.mjs", import.meta.url));
 const END_EVENTS = new Set(["Stop", "StopFailure", "SessionEnd"]);
@@ -121,6 +122,32 @@ function trackBusy(event) {
   }
 }
 
+const REST_BODY = { tempo: 0.15, tension: 0, focus: 0.5, depth: 0.25, lean: 0, domain: "none" };
+
+function sizeOf(path) {
+  try {
+    return path ? statSync(path).size : 0;
+  } catch {
+    return 0;
+  }
+}
+
+/** v0.2: fold the event into the rhythm state and add body / gesture to the first payload. */
+function withBodyLanguage(payload, sends) {
+  if (sends.length === 0) return sends;
+  const event = payload.hook_event_name;
+  const loaded = loadSignals();
+  const before = loaded ?? emptySignals();
+  const after = record(before, payload, Date.now(), sizeOf(payload.transcript_path));
+  if (loaded) saveSignals(after); // unreadable state: show this event, but don't overwrite the rhythm
+  const gesture = gestureFor(payload, before);
+  const body = END_EVENTS.has(event)
+    ? REST_BODY
+    : { ...bodyFrom(after), ...(event === "UserPromptSubmit" ? { depth: 0.2 } : {}) };
+  const [first, ...rest] = sends;
+  return [{ ...first, body, ...(gesture ? { gesture } : {}) }, ...rest];
+}
+
 async function main() {
   let payload;
   try {
@@ -129,7 +156,13 @@ async function main() {
     return;
   }
   trackBusy(payload.hook_event_name);
-  for (const { delay, ...body } of stateFor(payload)) {
+  let sends = stateFor(payload);
+  try {
+    sends = withBodyLanguage(payload, sends);
+  } catch {
+    // body language is an extra: fall back to plain states
+  }
+  for (const { delay, ...body } of sends) {
     if (delay) await new Promise((r) => setTimeout(r, delay));
     await post(body);
   }
