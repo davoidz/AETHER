@@ -1,0 +1,257 @@
+//! Local control API on 127.0.0.1:<port>
+//!
+//!   GET  /state   -> current presence payload
+//!   POST /state   -> {"state": "...", "intensity"?, "amplitude"?, "theme"?, "label"?}
+//!   GET  /ws      -> WebSocket; same JSON per message (state may be omitted to stream
+//!                    amplitude only), or {"heartbeat": true} to hold the current state.
+//!   GET  /health  -> "ok"
+//!
+//! Every accepted update is forwarded to the webview as the `aether://state` event.
+//! A watchdog reverts to idle after `idle_timeout_secs` without updates.
+
+use axum::{
+    extract::{
+        ws::{Message, WebSocket, WebSocketUpgrade},
+        Request, State,
+    },
+    http::{header, StatusCode},
+    middleware::{self, Next},
+    response::{IntoResponse, Response},
+    routing::get,
+    Json, Router,
+};
+use serde::{Deserialize, Serialize};
+use std::{
+    sync::Mutex,
+    time::{Duration, Instant},
+};
+use tauri::{AppHandle, Emitter, Manager};
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum PresenceState {
+    Idle,
+    Listening,
+    Thinking,
+    Executing,
+    Speaking,
+    Error,
+}
+
+/// What the webview receives. `amplitude` is only present when the triggering
+/// update carried one, so the renderer can tell a live stream from a stale value.
+#[derive(Debug, Clone, Serialize)]
+pub struct Presence {
+    pub state: PresenceState,
+    pub intensity: f32,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub amplitude: Option<f32>,
+    pub theme: String,
+    pub label: String,
+}
+
+impl Default for Presence {
+    fn default() -> Self {
+        Self {
+            state: PresenceState::Idle,
+            intensity: 0.5,
+            amplitude: None,
+            theme: "default".into(),
+            label: String::new(),
+        }
+    }
+}
+
+#[derive(Debug, Deserialize)]
+pub struct Update {
+    pub state: Option<PresenceState>,
+    pub intensity: Option<f32>,
+    pub amplitude: Option<f32>,
+    pub theme: Option<String>,
+    pub label: Option<String>,
+    /// `{"heartbeat": true}` only refreshes the idle timer (any message does that too).
+    #[serde(default)]
+    #[allow(dead_code)]
+    pub heartbeat: bool,
+}
+
+pub struct PresenceStore {
+    inner: Mutex<StoreInner>,
+}
+
+struct StoreInner {
+    current: Presence,
+    last_update: Instant,
+    /// Set by context-menu presets: exempt from the idle timeout until the next API update.
+    sticky: bool,
+}
+
+impl PresenceStore {
+    pub fn new() -> Self {
+        Self {
+            inner: Mutex::new(StoreInner {
+                current: Presence::default(),
+                last_update: Instant::now(),
+                sticky: false,
+            }),
+        }
+    }
+
+    pub fn snapshot(&self) -> Presence {
+        let mut p = self.inner.lock().unwrap().current.clone();
+        p.amplitude = None;
+        p
+    }
+
+    /// Merge an update. Returns the payload to emit (None for a bare heartbeat).
+    pub fn apply(&self, u: Update, sticky: bool) -> Option<Presence> {
+        let mut s = self.inner.lock().unwrap();
+        s.last_update = Instant::now();
+        s.sticky = sticky;
+        let changes_anything = u.state.is_some()
+            || u.intensity.is_some()
+            || u.amplitude.is_some()
+            || u.theme.is_some()
+            || u.label.is_some();
+        if !changes_anything {
+            return None;
+        }
+        if let Some(st) = u.state {
+            if st != s.current.state && u.label.is_none() {
+                s.current.label.clear();
+            }
+            s.current.state = st;
+        }
+        if let Some(i) = u.intensity {
+            s.current.intensity = clamp01(i);
+        }
+        if let Some(t) = u.theme {
+            s.current.theme = t;
+        }
+        if let Some(l) = u.label {
+            s.current.label = l.chars().take(120).collect();
+        }
+        let mut out = s.current.clone();
+        out.amplitude = u.amplitude.map(clamp01);
+        Some(out)
+    }
+
+    fn expire(&self, timeout: Duration) -> Option<Presence> {
+        let mut s = self.inner.lock().unwrap();
+        if s.sticky || s.current.state == PresenceState::Idle || s.last_update.elapsed() < timeout {
+            return None;
+        }
+        s.current.state = PresenceState::Idle;
+        s.current.label.clear();
+        s.last_update = Instant::now();
+        let mut out = s.current.clone();
+        out.amplitude = None;
+        Some(out)
+    }
+}
+
+fn clamp01(v: f32) -> f32 {
+    if v.is_finite() {
+        v.clamp(0.0, 1.0)
+    } else {
+        0.0
+    }
+}
+
+pub fn emit(app: &AppHandle, p: &Presence) {
+    let _ = app.emit("aether://state", p);
+}
+
+fn apply_and_emit(app: &AppHandle, u: Update) {
+    let store = app.state::<PresenceStore>();
+    if let Some(p) = store.apply(u, false) {
+        emit(app, &p);
+    }
+}
+
+// ------------------------------------------------------------------ handlers
+
+async fn get_state(State(app): State<AppHandle>) -> Json<Presence> {
+    Json(app.state::<PresenceStore>().snapshot())
+}
+
+async fn post_state(State(app): State<AppHandle>, Json(u): Json<Update>) -> Response {
+    if u.state.is_none() {
+        return (StatusCode::UNPROCESSABLE_ENTITY, Json(serde_json::json!({"error": "\"state\" is required"})))
+            .into_response();
+    }
+    apply_and_emit(&app, u);
+    (StatusCode::OK, Json(app.state::<PresenceStore>().snapshot())).into_response()
+}
+
+async fn ws_upgrade(State(app): State<AppHandle>, ws: WebSocketUpgrade) -> Response {
+    ws.on_upgrade(move |socket| ws_session(app, socket))
+}
+
+async fn ws_session(app: AppHandle, mut socket: WebSocket) {
+    if let Ok(hello) = serde_json::to_string(&app.state::<PresenceStore>().snapshot()) {
+        let _ = socket.send(Message::Text(hello.into())).await;
+    }
+    while let Some(Ok(msg)) = socket.recv().await {
+        let text = match msg {
+            Message::Text(t) => t,
+            Message::Close(_) => break,
+            _ => continue,
+        };
+        match serde_json::from_str::<Update>(&text) {
+            Ok(u) => apply_and_emit(&app, u),
+            Err(e) => {
+                let err = serde_json::json!({ "error": e.to_string() }).to_string();
+                if socket.send(Message::Text(err.into())).await.is_err() {
+                    break;
+                }
+            }
+        }
+    }
+}
+
+/// Browsers attach an Origin header; CLI tools and scripts don't. Refuse any
+/// non-local web origin so a random web page can't drive (or flood) the presence.
+async fn local_origin_only(req: Request, next: Next) -> Response {
+    if let Some(origin) = req.headers().get(header::ORIGIN).and_then(|v| v.to_str().ok()) {
+        let host = origin.split("://").nth(1).unwrap_or("").split(':').next().unwrap_or("");
+        let ok = origin == "null" || matches!(host, "localhost" | "127.0.0.1" | "tauri.localhost");
+        if !ok {
+            return (StatusCode::FORBIDDEN, "non-local origin").into_response();
+        }
+    }
+    next.run(req).await
+}
+
+pub async fn run(app: AppHandle, port: u16, idle_timeout: Duration) {
+    // idle watchdog
+    let wd_app = app.clone();
+    tauri::async_runtime::spawn(async move {
+        let mut tick = tokio::time::interval(Duration::from_millis(250));
+        loop {
+            tick.tick().await;
+            if let Some(p) = wd_app.state::<PresenceStore>().expire(idle_timeout) {
+                emit(&wd_app, &p);
+            }
+        }
+    });
+
+    let router = Router::new()
+        .route("/state", get(get_state).post(post_state))
+        .route("/ws", get(ws_upgrade))
+        .route("/health", get(|| async { "ok" }))
+        .layer(middleware::from_fn(local_origin_only))
+        .with_state(app);
+
+    let listener = match tokio::net::TcpListener::bind(("127.0.0.1", port)).await {
+        Ok(l) => l,
+        Err(e) => {
+            eprintln!("[aether] control server could not bind 127.0.0.1:{port}: {e}");
+            return;
+        }
+    };
+    eprintln!("[aether] control server on http://127.0.0.1:{port} (ws: /ws)");
+    if let Err(e) = axum::serve(listener, router).await {
+        eprintln!("[aether] control server stopped: {e}");
+    }
+}
