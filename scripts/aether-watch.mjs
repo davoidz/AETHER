@@ -23,6 +23,9 @@ export const PID_FILE = join(tmpdir(), "aether-watch.pid");
 const ROOT = join(homedir(), ".claude", "projects");
 const TICK_MS = 500;
 const BEAT_MS = 8000; // refresh AETHER's idle timer while busy
+const LONELY_BEAT_MS = 60000; // nobody subscribed to the relay: beat rarely, to save the free quota
+const STICK_MS = 60000; // keep following a transcript written this recently, even if another is newer
+const LOCK_GRACE_MS = 5000; // a lock file this young may still be getting its pid written
 const QUIET_MS = 9000; // no new entry for this long while busy: the mind slowly evolves
 const READ_MAX = 512 * 1024;
 const FRESH_MS = 30 * 60 * 1000; // a transcript untouched this long is not a live session
@@ -180,15 +183,44 @@ export function coalesce(sends) {
   ];
 }
 
-function alreadyRunning() {
+/** Whether `pid` is a live aether-watch (where /proc exists to tell; elsewhere, any live pid). */
+function isWatcher(pid) {
   try {
-    const pid = Number(readFileSync(PID_FILE, "utf8"));
-    if (!pid || pid === process.pid) return false;
     process.kill(pid, 0);
-    return true;
   } catch {
     return false;
   }
+  try {
+    return readFileSync(`/proc/${pid}/cmdline`, "utf8").includes("aether-watch");
+  } catch {
+    return true;
+  }
+}
+
+/**
+ * Takes the one-watcher-per-machine lock. Created atomically, so two shells starting at the
+ * same moment can't both run a watcher; a lock left by a dead watcher is taken over.
+ */
+export function takeLock(file = PID_FILE, now = Date.now()) {
+  for (let attempt = 0; attempt < 2; attempt++) {
+    try {
+      writeFileSync(file, String(process.pid), { flag: "wx" });
+      return true;
+    } catch (e) {
+      if (e.code !== "EEXIST") return false;
+    }
+    let held;
+    try {
+      held = readFileSync(file, "utf8");
+      const pid = Number(held);
+      if (pid === process.pid) return true;
+      if (pid ? isWatcher(pid) : now - statSync(file).mtimeMs < LOCK_GRACE_MS) return false;
+      if (readFileSync(file, "utf8") === held) rmSync(file); // still the stale lock: clear it
+    } catch {
+      // gone in between: try again
+    }
+  }
+  return false;
 }
 
 function releasePid() {
@@ -205,6 +237,13 @@ const sizeOf = (p) => {
     return statSync(p).size;
   } catch {
     return 0;
+  }
+};
+const ageOf = (p) => {
+  try {
+    return Date.now() - statSync(p).mtimeMs;
+  } catch {
+    return Infinity;
   }
 };
 
@@ -238,11 +277,16 @@ export async function run({ transport = makeTransport(), root = ROOT } = {}) {
 
   for (;;) {
     const newest = newestTranscript(root);
-    if (newest && newest !== file) {
+    // Two sessions in one container: stay with the one being followed while it is active.
+    if (newest && newest !== file && !(file && ageOf(file) < STICK_MS)) {
+      if (busy) await deliver(respond({ hook_event_name: "SessionEnd", session_id: session }), send);
       file = newest;
       session = basename(file, ".jsonl");
       offset = sizeOf(file); // follow from now on; don't replay history
       ids = new Map();
+      busy = false;
+      quiet = false;
+      lastKind = null;
     }
     if (file) {
       const read = readEntries(file, offset);
@@ -279,7 +323,7 @@ export async function run({ transport = makeTransport(), root = ROOT } = {}) {
     } else if (busy && !quiet && silent > QUIET_MS) {
       quiet = true;
       await send({ body: { mind: "evolve" } });
-    } else if (busy && Date.now() - lastSent > BEAT_MS) {
+    } else if (busy && Date.now() - lastSent > (transport.listeners === 0 ? LONELY_BEAT_MS : BEAT_MS)) {
       await send({ heartbeat: true });
     }
     if (!busy && silent > EXIT_AFTER_MS) return;
@@ -296,8 +340,7 @@ const dryTransport = {
 
 const invokedDirectly = process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.url);
 if (invokedDirectly && process.argv.includes("--run")) {
-  if (alreadyRunning()) process.exit(0);
-  writeFileSync(PID_FILE, String(process.pid));
+  if (!takeLock()) process.exit(0);
   const rootArg = process.argv.indexOf("--root");
   run({
     transport: process.argv.includes("--dry") ? dryTransport : makeTransport(),

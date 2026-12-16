@@ -227,7 +227,7 @@ impl Parts {
             state: u.state,
             intensity: u.intensity,
             amplitude: u.amplitude,
-            theme: u.theme,
+            theme: u.theme.map(sanitize_theme),
             label: u.label,
             body: u.body.and_then(sanitize_body),
             gesture: u.gesture.and_then(sanitize_gesture),
@@ -342,7 +342,7 @@ impl PresenceStore {
         let s = &mut *guard;
         let lead = s.lead.clone();
         s.sessions.retain(|k, v| *k == lead || v.last.elapsed() < SESSION_FORGET);
-        let lead_idle = s.sessions.get(&s.lead).is_none_or(|l| l.presence.state == PresenceState::Idle);
+        let lead_idle = s.sessions.get(&s.lead).map_or(true, |l| l.presence.state == PresenceState::Idle);
         let lead_quiet = s.last_update.elapsed() >= timeout;
         if !s.sticky && (lead_idle || lead_quiet) {
             if let Some(next) = successor(&s.sessions, &s.lead, timeout) {
@@ -366,6 +366,11 @@ impl PresenceStore {
         s.current = next;
         Some(s.current.clone())
     }
+}
+
+/// The webview knows two themes; anything else is the default (and never grows the payload).
+fn sanitize_theme(t: String) -> String {
+    if t == "monochrome" { t } else { "default".into() }
 }
 
 fn clamp01(v: f32) -> f32 {
@@ -548,6 +553,15 @@ mod tests {
         assert_eq!(done.state, PresenceState::Idle);
         let out = store.expire(Duration::from_secs(15)).unwrap();
         assert_eq!(out.state, PresenceState::Executing, "local:b took over without waiting");
+    }
+
+    #[test]
+    fn unknown_themes_become_the_default() {
+        let store = PresenceStore::new();
+        let u = Update { theme: Some("x".repeat(5000)), state: Some(PresenceState::Thinking), ..Update::default() };
+        assert_eq!(store.apply(u, false).unwrap().theme, "default");
+        let u = Update { theme: Some("monochrome".into()), state: Some(PresenceState::Thinking), ..Update::default() };
+        assert_eq!(store.apply(u, false).unwrap().theme, "monochrome");
     }
 
     #[test]

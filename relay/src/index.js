@@ -66,10 +66,37 @@ export class Room extends DurableObject {
   }
 }
 
+/** The request body as text, or null once it passes MAX_BODY bytes (chunked bodies included). */
+async function readCapped(request) {
+  if (Number(request.headers.get("content-length") || 0) > MAX_BODY) return null;
+  if (!request.body) return "";
+  const reader = request.body.getReader();
+  const chunks = [];
+  let size = 0;
+  for (;;) {
+    const { done, value } = await reader.read();
+    if (done) break;
+    size += value.byteLength;
+    if (size > MAX_BODY) {
+      await reader.cancel();
+      return null;
+    }
+    chunks.push(value);
+  }
+  const all = new Uint8Array(size);
+  let at = 0;
+  for (const c of chunks) {
+    all.set(c, at);
+    at += c.byteLength;
+  }
+  return new TextDecoder().decode(all);
+}
+
 async function publish(request, env, room) {
   if (!(await tokensMatch(bearer(request), env.PUBLISH_TOKEN))) return json(401, { error: "unauthorized" });
-  if (Number(request.headers.get("content-length") || 0) > MAX_BODY) return json(413, { error: "body too large" });
-  const parsed = parsePublish(await request.text());
+  const text = await readCapped(request);
+  if (text === null) return json(413, { error: "body too large" });
+  const parsed = parsePublish(text);
   if (parsed.error) return json(400, { error: parsed.error });
   const delivered = await room.broadcast(JSON.stringify({ ...parsed.value, at: Date.now() }));
   return json(202, { ok: true, delivered });

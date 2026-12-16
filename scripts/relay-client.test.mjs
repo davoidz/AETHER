@@ -1,11 +1,11 @@
 // Tests for the cloud side of AETHER: transport (local or relay) and the transcript watcher.
 import assert from "node:assert/strict";
-import { appendFileSync, mkdirSync, mkdtempSync, utimesSync, writeFileSync } from "node:fs";
+import { appendFileSync, mkdirSync, mkdtempSync, readFileSync, utimesSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
-import { curlConfig, forRelay, relayConfig, sessionKey } from "./aether-transport.mjs";
-import { coalesce, eventsFrom, newestTranscript, readEntries } from "./aether-watch.mjs";
+import { curlConfig, deliveredFrom, forRelay, relayConfig, sessionKey } from "./aether-transport.mjs";
+import { coalesce, eventsFrom, newestTranscript, readEntries, takeLock } from "./aether-watch.mjs";
 
 const dir = mkdtempSync(join(tmpdir(), "aether-test-"));
 
@@ -21,6 +21,8 @@ test("relay config comes from the environment or the file, and must be an http(s
   assert.equal(relayConfig({}, file).words, true);
   assert.equal(relayConfig({ AETHER_RELAY_URL: "https://r.example.dev/path?x" }), null);
   assert.equal(relayConfig({ AETHER_RELAY_URL: "file:///etc/passwd" }), null);
+  assert.equal(relayConfig({ AETHER_RELAY_URL: "http://r.example.dev" }), null, "no token in clear over a network");
+  assert.equal(relayConfig({ AETHER_RELAY_URL: "http://127.0.0.1:8787" }).url, "http://127.0.0.1:8787");
 });
 
 test("only derived signals leave through the relay", () => {
@@ -29,6 +31,8 @@ test("only derived signals leave through the relay", () => {
   assert.deepEqual(forRelay(p, { words: true }).words, ["secretproject"]);
   assert.equal(sessionKey("cse_01AbC/../x!"), "cse01AbCx");
   assert.equal(sessionKey(""), "default");
+  assert.equal(deliveredFrom('{"ok":true,"delivered":2}'), 2);
+  assert.equal(deliveredFrom("<html>"), null);
 });
 
 test("curl config escapes the body and keeps the token off the command line", () => {
@@ -101,4 +105,16 @@ test("only complete lines are read, and the newest fresh transcript is followed"
   r = readEntries(live, r.offset);
   assert.deepEqual(r.entries, [{ type: "assistant" }]);
   assert.equal(newestTranscript(join(dir, "nowhere")), null);
+});
+
+test("only one watcher holds the lock; a dead watcher's lock is taken over", () => {
+  const lock = join(dir, "watch.pid");
+  assert.equal(takeLock(lock), true);
+  assert.equal(readFileSync(lock, "utf8"), String(process.pid));
+  assert.equal(takeLock(lock), true, "re-taking our own lock is fine");
+  writeFileSync(lock, "999999"); // no such process
+  assert.equal(takeLock(lock), true);
+  writeFileSync(lock, ""); // another watcher is writing its pid right now
+  assert.equal(takeLock(lock), false);
+  assert.equal(takeLock(lock, Date.now() + 60000), true, "an empty lock that stays empty is stale");
 });

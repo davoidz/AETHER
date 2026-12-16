@@ -12,30 +12,43 @@ set -u
 
 URL="${AETHER_RELAY_URL:-}"
 URL="${URL%/}"
-case "$URL" in
-  https://*|http://*) ;;
-  *) echo "aether: set AETHER_RELAY_URL to the relay's https:// address"; exit 0 ;;
-esac
+# https only (plain http just for a relay on this machine), and nothing that needs quoting.
+if ! printf '%s' "$URL" | grep -Eq '^(https://[A-Za-z0-9.-]+|http://(localhost|127\.0\.0\.1))(:[0-9]+)?$'; then
+  echo "aether: set AETHER_RELAY_URL to the relay's https:// address"
+  exit 0
+fi
 
+# Filled in when the relay is built: the SHA-256 of each file below.
+AETHER_SUMS=""
+FILES="aether-watch.mjs aether-transport.mjs claude-hook.mjs claude-signals.mjs claude-thoughts.mjs aether-heartbeat.mjs"
 DIR="$HOME/.aether"
-mkdir -p "$DIR" || exit 0
-for f in aether-watch.mjs aether-transport.mjs claude-hook.mjs claude-signals.mjs claude-thoughts.mjs aether-heartbeat.mjs; do
-  if ! curl -fsSL "$URL/client/$f" -o "$DIR/$f.tmp"; then
+MARK="# aether-presence watcher"
+
+TMP=$(mktemp -d) || exit 0
+trap 'rm -rf "$TMP"' EXIT
+
+# Download everything first; install nothing unless all of it arrived intact.
+for f in $FILES; do
+  if ! curl -fsSL --connect-timeout 10 --max-time 30 --retry 2 "$URL/client/$f" -o "$TMP/$f"; then
     echo "aether: could not fetch $f from $URL (is the host in the environment's allowed domains?)"
-    rm -f "$DIR/$f.tmp"
     exit 0
   fi
-  mv "$DIR/$f.tmp" "$DIR/$f"
+done
+if [ -n "$AETHER_SUMS" ] && ! (cd "$TMP" && printf '%s\n' "$AETHER_SUMS" | sha256sum -c --quiet - >/dev/null 2>&1); then
+  echo "aether: the downloaded files do not match their checksums; nothing installed"
+  exit 0
+fi
+mkdir -p "$DIR" || exit 0
+for f in $FILES; do
+  mv -f "$TMP/$f" "$DIR/$f" || exit 0
 done
 printf '{"url":"%s"}\n' "$URL" > "$DIR/relay.json"
 
 cat > "$DIR/start.sh" <<'START'
 #!/bin/sh
-# Starts the AETHER watcher once per machine, detached and silent.
+# Starts the AETHER watcher, detached and silent; the watcher itself allows one per machine.
 [ -f "$HOME/.aether/aether-watch.mjs" ] || exit 0
 command -v node >/dev/null 2>&1 || exit 0
-pid=$(cat /tmp/aether-watch.pid 2>/dev/null)
-if [ -n "$pid" ] && kill -0 "$pid" 2>/dev/null; then exit 0; fi
 if command -v setsid >/dev/null 2>&1; then
   setsid node "$HOME/.aether/aether-watch.mjs" --run </dev/null >/dev/null 2>&1 &
 else
@@ -45,15 +58,15 @@ exit 0
 START
 chmod +x "$DIR/start.sh"
 
-# Claude Code builds its shell snapshot by sourcing the shell startup file, so a line at the
-# very top (before any "not interactive, stop here" guard) starts the watcher with the session.
-LINE='[ -x "$HOME/.aether/start.sh" ] && "$HOME/.aether/start.sh" # aether'
-for rc in "$HOME/.bashrc" "$HOME/.profile" "$HOME/.zshrc"; do
+# Claude Code builds the session's shell by sourcing the shell's startup file (~/.bashrc for
+# bash), so a line at the very top, before any "not interactive: stop here" guard, starts the
+# watcher with the session. Written in place, so a symlinked or protected file stays as it is.
+LINE="[ -x \"\$HOME/.aether/start.sh\" ] && \"\$HOME/.aether/start.sh\" $MARK"
+for rc in "$HOME/.bashrc" "$HOME/.zshrc"; do
   [ "$rc" = "$HOME/.zshrc" ] && [ ! -f "$rc" ] && continue
-  touch "$rc"
-  if ! grep -q '# aether$' "$rc"; then
-    { printf '%s\n' "$LINE"; cat "$rc"; } > "$rc.aether-tmp" && mv "$rc.aether-tmp" "$rc"
-  fi
+  [ -f "$rc" ] || : > "$rc"
+  grep -qF "$MARK" "$rc" && continue
+  { printf '%s\n' "$LINE"; cat "$rc"; } > "$TMP/rc" && cat "$TMP/rc" > "$rc"
 done
 echo "aether: watcher installed; relay $URL"
 exit 0

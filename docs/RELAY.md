@@ -25,7 +25,8 @@ your computer ◀──────── one outbound WebSocket ─────
   a relay configured (`~/.aether/relay.json` or `AETHER_RELAY_URL`) it publishes with `curl`,
   which goes through a cloud sandbox's proxy; otherwise it posts to the local app.
 - **Subscriber** (`src-tauri/src/relay.rs`): AETHER connects out to the relay when
-  `~/.aether-presence/relay.json` exists, reconnects with backoff, and pings every 30 seconds.
+  `~/.aether-presence/relay.json` exists, reconnects with backoff, and pings every 30 seconds;
+  a relay that stops answering for 75 seconds counts as gone and is reconnected.
   Relayed sessions are tagged `cloud:<id>`, so they can never pose as a local session.
 - **Sessions** (`src-tauri/src/sessions.rs`): every update now names its session. One session
   leads and moves the body. It keeps the lead until it goes quiet for 25 seconds or sits idle
@@ -60,7 +61,8 @@ npx wrangler secret put SUBSCRIBE_TOKEN
 
 Cloudflare's free plan is enough: it allows 100,000 Worker requests and 100,000 Durable Object
 requests a day, and each published update uses one of each. The watcher merges what happens
-in each half second into one update and sends a heartbeat every 8 seconds while busy.
+in each half second into one update and sends a heartbeat every 8 seconds while busy, or once
+a minute when no AETHER window is subscribed.
 
 ### 2. Point AETHER at it
 
@@ -86,10 +88,22 @@ edit it at claude.ai/code):
    curl -fsSL https://aether-relay.<your-subdomain>.workers.dev/client/cloud-setup.sh | AETHER_RELAY_URL=https://aether-relay.<your-subdomain>.workers.dev bash || true
    ```
 
-The setup script installs the watcher into `~/.aether` and adds one line to the top of
-`~/.bashrc` and `~/.profile` that starts it. Claude Code sources that file when it builds the
-session's shell, so the watcher starts with the session's shell and follows the newest
-transcript under `~/.claude/projects`.
+The setup script downloads the watcher, checks every file against the SHA-256 sums built into
+it, installs it into `~/.aether`, and adds one line to the top of `~/.bashrc` that starts it.
+Claude Code sources that file when it builds the session's shell, so the watcher starts with
+the session and follows its transcript under `~/.claude/projects`. Only one watcher runs per
+container. The relay address must be `https://` (plain `http://` is accepted only for
+`localhost`), so the publish token never crosses a network unencrypted.
+
+The relay serves these scripts publicly (they hold no secrets), and the cloud session runs
+them, so whoever controls the relay's deployment controls that code. To pin it to the exact
+version you reviewed, use the sha256 that `npm run build` prints for `cloud-setup.sh`:
+
+```bash
+curl -fsSL https://<relay>/client/cloud-setup.sh -o /tmp/aether-setup.sh && echo "<sha256>  /tmp/aether-setup.sh" | sha256sum -c --quiet && AETHER_RELAY_URL=https://<relay> bash /tmp/aether-setup.sh || true
+```
+
+A pinned script has to be updated after each relay deploy that changes the scripts.
 
 If your plan has no network secrets, put `AETHER_RELAY_TOKEN=<PUBLISH_TOKEN>` in the
 environment's variables instead. Anyone who can use the environment can read it there.
