@@ -1,4 +1,6 @@
 import { SceneManager } from "./engine/SceneManager";
+import { GESTURES, isGesture, parseBody } from "./engine/body";
+import { ThoughtWords } from "./engine/ThoughtWords";
 import { isPresenceState, STATES, type StatePayload, type ThemeName } from "./types";
 
 const MIN_SIZE = 160;
@@ -9,6 +11,7 @@ const labelEl = document.getElementById("label") as HTMLDivElement;
 const devEl = document.getElementById("dev") as HTMLDivElement;
 
 const engine = new SceneManager(canvas);
+const thoughts = new ThoughtWords(document.getElementById("thoughts") as HTMLDivElement);
 const inTauri = "__TAURI_INTERNALS__" in window;
 
 // ---------------------------------------------------------------- state intake
@@ -29,6 +32,10 @@ function showLabel() {
 }
 
 function applyPayload(p: StatePayload) {
+  // v0.2: body / gesture / words may arrive with or without a state change
+  if (p.body && typeof p.body === "object") engine.setTarget({ body: parseBody(p.body, engine.body) });
+  if (isGesture(p.gesture)) engine.gesture(p.gesture);
+  if (Array.isArray(p.words)) thoughts.show(p.words.filter((w): w is string => typeof w === "string"));
   if (!isPresenceState(p.state)) return;
   const theme: ThemeName | undefined = p.theme === "monochrome" ? "monochrome" : p.theme ? "default" : undefined;
   engine.setTarget({
@@ -139,10 +146,22 @@ function initBrowserPreview() {
     engine.onFrame = (fps) => (devEl.textContent = `${engine.state} · ${fps.toFixed(0)} fps · keys 1–6`);
   }
   document.body.style.background = q.get("bg") ?? "";
+  // keys 1-6: states. q w e r t y u i: gestures. Body via ?body={"focus":0.9,...}
+  const gestureKeys = "qwertyui";
   window.addEventListener("keydown", (e) => {
     const i = Number(e.key) - 1;
     if (i >= 0 && i < STATES.length) applyPayload({ state: STATES[i], label: STATES[i] });
+    const g = gestureKeys.indexOf(e.key);
+    if (g >= 0) applyPayload({ gesture: GESTURES[g], words: [GESTURES[g]] });
   });
+  const body = q.get("body");
+  if (body) {
+    try {
+      applyPayload({ body: JSON.parse(body) });
+    } catch {
+      console.warn("[aether] ?body= is not valid JSON");
+    }
+  }
   // Expose for scripted tests: window.aether.apply({state:"thinking"})
   (window as unknown as { aether: unknown }).aether = { apply: applyPayload, settle: () => engine.settle() };
 }

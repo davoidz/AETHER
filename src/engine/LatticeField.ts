@@ -1,5 +1,6 @@
 import * as THREE from "three";
 import type { FieldParams } from "../types";
+import type { GestureFrame } from "./body";
 import { edgeFragment, edgeVertex, nodeFragment, nodeVertex } from "./shaders";
 
 export const NODE_POOL = 1200;
@@ -40,6 +41,7 @@ export interface FrameInput {
   time: number;
   amplitude: number; // smoothed 0..1
   jitter: number; // error-entry jitter envelope 0..1
+  gestures?: GestureFrame; // v0.2 one-shot motions
 }
 
 /**
@@ -251,7 +253,7 @@ export class LatticeField {
 
   private yaw = 0;
 
-  update({ p, time: t, amplitude: amp, jitter }: FrameInput, dt: number) {
+  update({ p, time: t, amplitude: amp, jitter, gestures: g }: FrameInput, dt: number) {
     this.yaw += p.flow * dt;
     const cy = Math.cos(this.yaw), sy = Math.sin(this.yaw);
     const ct = Math.cos(TILT), st = Math.sin(TILT);
@@ -270,6 +272,17 @@ export class LatticeField {
     const jit = jitter * 0.09;
     const af = p.activeFraction;
 
+    // gestures (v0.2): each is 0 when not playing
+    const absorb = g ? 1 - 0.14 * g.absorb.amp : 1;
+    const budAmp = g ? g.bud.amp * 0.6 * p.radius : 0;
+    const budCluster = g ? Math.floor(g.bud.seed * 6) : -1;
+    const rippleAmp2 = g ? g.ripple.amp * 0.2 : 0;
+    const rippleFront = g ? g.ripple.phase * Math.PI : 0;
+    const scanAmp = g ? g.scan.amp : 0;
+    const scanY = g ? (g.scan.phase * 2.4 - 1.2) * p.radius : 0;
+    const sparkAmp = g ? g.spark.amp : 0;
+    const calm = g ? 1 - g.settle.amp : 1;
+
     for (let i = 0; i < this.n; i++) {
       const i3 = i * 3;
       const dx = this.dir[i3], dy = this.dir[i3 + 1], dz = this.dir[i3 + 2];
@@ -279,7 +292,7 @@ export class LatticeField {
       // executing: snap inner shells to 3 discrete radii (crystalline layering)
       if (p.crystal > 0.001 && rho < 1) rho += (Math.round(rho * 3) / 3 - rho) * p.crystal;
 
-      let r = rho * p.radius * breath;
+      let r = rho * p.radius * breath * absorb;
 
       // thinking: multi-lobed harmonic deformation, blended between integer orders (seam-free)
       if (p.harmonicAmp > 0.001) {
@@ -294,6 +307,13 @@ export class LatticeField {
 
       let x = dx * r, y = dy * r, z = dz * r;
 
+      // bud: one cluster pushes out as a lobe (handing work to a sub-agent)
+      if (budAmp > 0.0005 && this.cluster[i] === budCluster) {
+        x += dx * budAmp;
+        y += dy * budAmp;
+        z += dz * budAmp;
+      }
+
       // error: push the six axis-clusters apart
       if (fragOffset > 0.0005) {
         const c = this.cluster[i];
@@ -305,7 +325,7 @@ export class LatticeField {
 
       // Brownian micro-motion (smooth, seeded) + error jitter
       if (p.brownian > 0.0001 || jit > 0.0001) {
-        const b = p.brownian + jit * (0.5 + 0.5 * Math.sin(t * 47 + s * 91));
+        const b = p.brownian * calm + jit * (0.5 + 0.5 * Math.sin(t * 47 + s * 91));
         x += b * Math.sin(t * 1.3 + s * 61.7);
         y += b * Math.sin(t * 1.1 + s * 23.3);
         z += b * Math.sin(t * 0.9 + s * 47.1);
@@ -337,6 +357,17 @@ export class LatticeField {
         wz *= k;
       }
 
+      // ripple: a single ring travels outward from the view-center (wrote something)
+      if (rippleAmp2 > 0.0005) {
+        const len = Math.sqrt(wx * wx + wy * wy + wz * wz) || 1;
+        const arc = Math.acos(Math.max(-1, Math.min(1, wz / len)));
+        const d = arc - rippleFront;
+        const k = 1 + rippleAmp2 * Math.exp(-d * d * 18);
+        wx *= k;
+        wy *= k;
+        wz *= k;
+      }
+
       this.pos[i3] = wx;
       this.pos[i3 + 1] = wy;
       this.pos[i3 + 2] = wz;
@@ -344,7 +375,15 @@ export class LatticeField {
       // activation: rank-ordered smooth fade so node count changes continuously
       const rk = this.rank[i];
       const on = Math.min(1, Math.max(0, (af - rk) / 0.04 + 0.5));
-      this.alpha[i] = on * warn;
+      let glow = 1;
+      // scan: a bright band sweeps top to bottom (searching)
+      if (scanAmp > 0.001) {
+        const dy2 = (wy - scanY) / (0.18 * p.radius);
+        glow += 3 * scanAmp * Math.exp(-dy2 * dy2);
+      }
+      // spark: the brightest nodes flash (a new thought landed)
+      if (sparkAmp > 0.001 && s > 0.8) glow += 2.5 * sparkAmp;
+      this.alpha[i] = on * warn * glow;
     }
     this.nodePosAttr.needsUpdate = true;
     this.nodeAlphaAttr.needsUpdate = true;

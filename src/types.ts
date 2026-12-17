@@ -5,11 +5,17 @@ export type ThemeName = "default" | "monochrome";
 
 /** Payload accepted by POST /state and ws://127.0.0.1:9420/ws (mirrors server.rs). */
 export interface StatePayload {
-  state: PresenceState;
+  state?: PresenceState;
   intensity?: number; // 0..1
   amplitude?: number; // 0..1
   theme?: ThemeName | string;
   label?: string;
+  /** v0.2 body language: continuous posture dials (see src/engine/body.ts). */
+  body?: Record<string, unknown> | null;
+  /** v0.2 one-shot gesture name. */
+  gesture?: string;
+  /** v0.2 key terms to drift through the lattice once. */
+  words?: string[];
 }
 
 /**
