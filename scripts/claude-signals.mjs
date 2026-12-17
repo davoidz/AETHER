@@ -35,6 +35,22 @@ function domainOfPath(p) {
   return EXT_DOMAIN.get(ext) || null;
 }
 
+// v0.3: the way of moving each kind of act is expressed with (docs/MOVEMENT-LANGUAGE.md)
+const VERB_OF = {
+  read: "follow", // tracing a path through someone else's text
+  search: "probe", // reaching out to test where something is
+  write: "grow", // building outward
+  run: "probe", // trying it and seeing what comes back
+  web: "explore", // ranging wide
+  delegate: "lead", // setting off and having others fall in
+  skill: "coalesce", // gathering know-how into form
+  talk: "weave", // drawing the threads together for you
+  other: "explore",
+};
+const verbOf = (c) => (c.domain === "design" && c.kind === "other" ? "grow" : VERB_OF[c.kind] || "explore");
+const MAX_OPEN = 6;
+const OPEN_MAX_AGE_MS = 15 * 60 * 1000;
+
 const strip = (name) => String(name || "").replace(/^mcp__[^_]+(?:_[^_]+)*?__/, "");
 
 /**
@@ -73,7 +89,7 @@ export function classify(toolName, input = {}) {
 }
 
 export function emptySignals(now = Date.now()) {
-  return { turnStart: now, calls: [], failures: [], streak: 0, transcript: null, transcriptOffset: 0 };
+  return { turnStart: now, calls: [], open: [], failures: [], streak: 0, transcript: null, transcriptOffset: 0 };
 }
 
 /**
@@ -113,12 +129,21 @@ export function record(s, payload, now = Date.now(), transcriptSize = 0) {
     return { ...emptySignals(now), transcript, transcriptOffset: transcriptSize };
   }
   const c = classify(payload.tool_name, payload.tool_input);
+  const open = (s.open || []).filter((o) => now - o.t < OPEN_MAX_AGE_MS);
+  const id = String(payload.tool_use_id || "").slice(0, 40);
   if (event === "PreToolUse") {
     const call = { t: now, kind: c.kind, domain: c.domain, target: String(c.target).slice(0, 200), lean: c.lean };
-    return { ...s, transcript, calls: [...s.calls, call].slice(-MAX_CALLS) };
+    const act = { id: id || `t${now}`, verb: verbOf(c), delegated: c.kind === "delegate", t: now };
+    return { ...s, transcript, calls: [...s.calls, call].slice(-MAX_CALLS), open: [...open, act].slice(-MAX_OPEN) };
   }
-  if (event === "PostToolUseFailure") return { ...s, transcript, failures: [...s.failures, now].slice(-8), streak: 0 };
-  if (event === "PostToolUse") return { ...s, transcript, streak: s.streak + 1 };
+  // a finished call leaves the body; without an id, the oldest open call of that kind does
+  const close = () => {
+    if (id) return open.filter((o) => o.id !== id);
+    const i = open.findIndex((o) => o.verb === verbOf(c));
+    return i < 0 ? open : [...open.slice(0, i), ...open.slice(i + 1)];
+  };
+  if (event === "PostToolUseFailure") return { ...s, transcript, open: close(), failures: [...s.failures, now].slice(-8), streak: 0 };
+  if (event === "PostToolUse") return { ...s, transcript, open: close(), streak: s.streak + 1 };
   return { ...s, transcript };
 }
 
@@ -143,6 +168,20 @@ export function bodyFrom(s, now = Date.now()) {
   const body = { focus, tempo, tension, confidence, lean: last ? last.lean : 0 };
   const rounded = Object.fromEntries(Object.entries(body).map(([k, v]) => [k, round(v)]));
   return { ...rounded, domain: (last && last.domain) || "none" };
+}
+
+/** v0.3: what is going on at once, for AETHER's voices. Most recent three. */
+export function voicesFrom(s) {
+  return (s.open || []).slice(-3).map((o) => ({ id: o.id, verb: o.verb, ...(o.delegated ? { delegated: true, weight: 0.25 } : {}) }));
+}
+
+/** v0.3: the mind's own verb implied by this event, or null to leave it to the thought reader. */
+export function mindFor(event) {
+  if (event === "UserPromptSubmit") return "coalesce"; // gathering attention around a new ask
+  if (event === "PostToolUseFailure") return "scatter";
+  if (event === "Notification") return "hold"; // waiting on you, attentive
+  if (event === "Stop" || event === "SessionEnd" || event === "StopFailure") return "rest";
+  return null;
 }
 
 /** Gesture for this hook event, or null. */

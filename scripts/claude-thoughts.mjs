@@ -108,6 +108,26 @@ export function keywords(text, recent = new Set(), n = WORDS_PER_THOUGHT) {
     .map((k) => shape.get(k));
 }
 
+// v0.3: which way a passage of reasoning is moving
+const MIND_CUES = [
+  ["deduce", /\b(or|either|whether|alternatively|instead|option|options|could|might|versus|vs|trade-?off|which one)\b|\?/gi],
+  ["coalesce", /\b(so|therefore|thus|decide|decided|conclusion|plan|settled|final|in short|that means)\b/gi],
+  ["probe", /\b(check|test|verify|confirm|try|see if|look at|inspect|measure|debug)\b/gi],
+  ["grow", /\b(build|add|create|write|implement|extend|make|draft)\b/gi],
+  ["weave", /\b(connect|combine|together|integrate|link|both|relate|merge)\b/gi],
+  ["explore", /\b(wonder|explore|idea|imagine|what if|perhaps|curious|broad)\b/gi],
+];
+
+/** The mind's verb for a passage of reasoning: the cue family that dominates it, else "evolve". */
+export function mindFrom(text) {
+  let best = "evolve", score = 1;
+  for (const [verb, re] of MIND_CUES) {
+    const n = (String(text).match(re) || []).length;
+    if (n > score) { best = verb; score = n; }
+  }
+  return best;
+}
+
 /** How deep the reasoning is getting, 0..1, from total thinking volume this turn. */
 export function depthFrom(totalChars, elapsedMs) {
   // saturating curves: a long turn deepens gradually instead of pinning at 1 after a few minutes

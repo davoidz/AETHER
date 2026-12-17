@@ -16,6 +16,8 @@ export interface StatePayload {
   gesture?: string;
   /** v0.2 key terms to drift through the lattice once. */
   words?: string[];
+  /** v0.3 things being done at once: [{id, verb, weight?, delegated?}] (see docs/MOVEMENT-LANGUAGE.md). */
+  voices?: unknown[];
 }
 
 /**

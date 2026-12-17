@@ -1,4 +1,5 @@
 import type { FieldParams } from "../types";
+import { isVerb, type Verb } from "./motion/verbs";
 
 /**
  * Body language (v0.2).
@@ -19,6 +20,7 @@ export interface BodyDials {
   confidence: number; // 0 unsure / trying things .. 1 steady
   lean: number; // -1 taking in (read, search) .. +1 giving out (write, speak)
   domain: Domain | null; // what the work is about, shown as a tint
+  mind: Verb; // v0.3: how the mind itself is moving (see motion/verbs.ts)
 }
 
 export const NEUTRAL_BODY: BodyDials = {
@@ -29,6 +31,7 @@ export const NEUTRAL_BODY: BodyDials = {
   confidence: 0.6,
   lean: 0,
   domain: null,
+  mind: "rest",
 };
 
 type RGB = [number, number, number];
@@ -64,6 +67,7 @@ export function parseBody(raw: unknown, prev: BodyDials = NEUTRAL_BODY): BodyDia
     confidence: num(r.confidence, 0, 1, prev.confidence),
     lean: num(r.lean, -1, 1, prev.lean),
     domain,
+    mind: isVerb(r.mind) ? r.mind : prev.mind,
   };
 }
 

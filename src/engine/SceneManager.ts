@@ -1,6 +1,7 @@
 import * as THREE from "three";
 import { STATE_PARAMS, themed, type FieldParams, type PresenceState, type ThemeName } from "../types";
 import { LatticeField } from "./LatticeField";
+import type { Activity } from "./motion/Flock";
 import {
   applyBody,
   gestureFrame,
@@ -87,6 +88,7 @@ export class SceneManager {
 
   private target: Target = { state: "idle", intensity: 0.5, theme: "default", body: NEUTRAL_BODY };
   private gestures: ActiveGesture[] = [];
+  private activities: readonly Activity[] = [];
   private ampTarget = 0;
   private ampSmoothed = 0;
   private lastAmpAt = -1e9;
@@ -152,7 +154,8 @@ export class SceneManager {
 
   get isActive() {
     const s = this.target.state;
-    return s === "thinking" || s === "speaking" || s === "listening" || s === "executing";
+    // the flock is always alive, so only a truly idle, resting body drops to 30 fps
+    return s !== "idle" || this.target.body.mind !== "rest" || this.activities.length > 0;
   }
 
   get state(): PresenceState {
@@ -168,10 +171,17 @@ export class SceneManager {
       this.omega = next.state === "executing" || next.state === "error" ? 13 : 9;
     }
     pack(targetParams(this.target), this.tgt);
+    if (next.body) this.field.flock.setActivity(this.target.body.mind, this.activities);
   }
 
   get body(): BodyDials {
     return this.target.body;
+  }
+
+  /** v0.3: the things being done at once besides thinking; each may become its own voice. */
+  setActivities(activities: readonly Activity[]) {
+    this.activities = activities;
+    this.field.flock.setActivity(this.target.body.mind, activities);
   }
 
   /** Play a one-shot gesture on top of whatever the field is doing. */
@@ -273,7 +283,7 @@ export class SceneManager {
 
     this.gestures = liveGestures(this.gestures, t);
     const g = gestureFrame(this.gestures, t);
-    this.field.update({ p: this.live, time: t, amplitude: this.ampSmoothed, jitter: Math.max(jitter, g.flinch.amp), gestures: g }, dt);
+    this.field.update({ p: this.live, time: t, amplitude: this.ampSmoothed, jitter: Math.max(jitter, g.flinch.amp), gestures: g, effort: this.target.body }, dt);
 
     const hu = this.halo.material.uniforms;
     (hu.uColor.value as THREE.Color).setRGB(this.live.color[0], this.live.color[1], this.live.color[2]);
