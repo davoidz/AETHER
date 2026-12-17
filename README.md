@@ -49,6 +49,52 @@ curl http://127.0.0.1:9420/state
 `{"heartbeat":true}` holds the current state. Any non-idle state reverts to idle after 15 s without a message.
 Requests carrying a non-local browser `Origin` are refused (403), so web pages can't drive it.
 
+## Claude Code integration
+
+`scripts/claude-hook.mjs` turns Claude Code hook events into AETHER states:
+
+| Hook event | State | Label |
+|---|---|---|
+| UserPromptSubmit, PostToolUse | thinking | Thinking… |
+| PreToolUse | executing | tool + short detail, e.g. `Bash: Build release` |
+| PostToolUseFailure, StopFailure | error | what failed |
+| Notification | listening | the notification text |
+| Stop | speaking for 2.5 s, then idle | Done |
+| SessionEnd | idle | |
+
+While a turn is running, the hook keeps a detached `scripts/aether-heartbeat.mjs` sending
+`{"heartbeat":true}` over the WebSocket every 5 s, so long thinking doesn't trip the 15 s idle timeout.
+It exits when the turn ends, after 10 min with no hook event, or when AETHER can't be reached.
+If AETHER isn't running, the hook does nothing and always exits 0, so it never slows or breaks Claude.
+
+To enable it, add a hook entry per event to `~/.claude/settings.json` (merge with any hooks you have),
+using the absolute path to the script:
+
+```json
+{
+  "hooks": {
+    "UserPromptSubmit":   [{ "hooks": [{ "type": "command", "command": "node /path/to/aether-presence/scripts/claude-hook.mjs", "timeout": 5 }] }],
+    "PreToolUse":         [{ "hooks": [{ "type": "command", "command": "node /path/to/aether-presence/scripts/claude-hook.mjs", "timeout": 5 }] }],
+    "PostToolUse":        [{ "hooks": [{ "type": "command", "command": "node /path/to/aether-presence/scripts/claude-hook.mjs", "timeout": 5 }] }],
+    "PostToolUseFailure": [{ "hooks": [{ "type": "command", "command": "node /path/to/aether-presence/scripts/claude-hook.mjs", "timeout": 5 }] }],
+    "Notification":       [{ "hooks": [{ "type": "command", "command": "node /path/to/aether-presence/scripts/claude-hook.mjs", "timeout": 5 }] }],
+    "StopFailure":        [{ "hooks": [{ "type": "command", "command": "node /path/to/aether-presence/scripts/claude-hook.mjs", "timeout": 5 }] }],
+    "SessionEnd":         [{ "hooks": [{ "type": "command", "command": "node /path/to/aether-presence/scripts/claude-hook.mjs", "timeout": 5 }] }],
+    "Stop":               [{ "hooks": [{ "type": "command", "command": "node /path/to/aether-presence/scripts/claude-hook.mjs", "timeout": 5, "async": true }] }]
+  }
+}
+```
+
+`Stop` is async because it waits 2.5 s before going idle. Set `AETHER_PORT` if you changed the port.
+
+## Windows build note
+
+If `cargo` reports ``linker `link.exe` not found`` even though the VS Build Tools are installed, run the build
+from a Visual Studio developer environment, e.g.
+`cmd /c '"%ProgramFiles(x86)%\Microsoft Visual Studio\18\BuildTools\VC\Auxiliary\Build\vcvars64.bat" && npm run tauri dev'`.
+``LNK1181: cannot open input file 'kernel32.lib'`` means the Windows 10/11 SDK is missing: install it with
+`winget install Microsoft.WindowsSDK.10.0.26100` from an admin terminal.
+
 ## Config
 
 `~/.aether-presence/config.json` — `x`, `y` (physical px), `size` (logical px), `always_on_top`, `port`,
