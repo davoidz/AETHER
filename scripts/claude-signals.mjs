@@ -122,6 +122,11 @@ export function saveSignals(s, file = SIGNALS_FILE) {
 
 /** Pure: fold one hook event into the signal state. Returns a new object. */
 export function record(s, payload, now = Date.now(), transcriptSize = 0) {
+  const session = payload.session_id ? String(payload.session_id).slice(0, 64) : s.session;
+  return { ...recordEvent(s, payload, now, transcriptSize), ...(session ? { session } : {}) };
+}
+
+function recordEvent(s, payload, now, transcriptSize) {
   const event = payload.hook_event_name;
   const transcript = payload.transcript_path || s.transcript;
   if (event === "UserPromptSubmit") {
