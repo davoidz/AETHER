@@ -1,6 +1,7 @@
 {
   // AETHER relay: Claude sessions anywhere publish presence; AETHER on your PC subscribes.
-  // Secrets (set with `npx wrangler secret put <NAME>`): PUBLISH_TOKEN, SUBSCRIBE_TOKEN.
+  // Secrets (set with `npx wrangler secret put <NAME>`): PUBLISH_TOKEN, SUBSCRIBE_TOKEN, and
+  // MCP_TOKEN to turn on the chat connector at /mcp/<MCP_TOKEN> (docs/CHATS.md).
   "$schema": "../node_modules/wrangler/config-schema.json",
   "name": "aether-relay",
   "main": "src/index.js",
@@ -8,7 +9,8 @@
   "durable_objects": {
     "bindings": [{ "name": "ROOM", "class_name": "Room" }]
   },
-  // Free plan: SQLite-backed Durable Objects only. The room keeps no data; it only fans out.
+  // Free plan: SQLite-backed Durable Objects only. The room keeps no messages; it only fans out.
+  // Chat pulses keep one end time per chat while its moment holds (see Room.pulse).
   "migrations": [{ "tag": "v1", "new_sqlite_classes": ["Room"] }],
   "observability": { "enabled": false }
 }

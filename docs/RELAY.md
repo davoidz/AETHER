@@ -118,6 +118,8 @@ environment's variables instead. Anyone who can use the environment can read it 
 - The project's coordinator chat runs its agent loop outside the container, so it has no
   transcript there and isn't shown.
 - Words from cloud reasoning are off by default (see above).
+- Regular Claude chats (claude.ai, the desktop and mobile apps) reach AETHER through the relay's
+  MCP connector instead; see [CHATS.md](CHATS.md).
 
 ## Test locally
 
