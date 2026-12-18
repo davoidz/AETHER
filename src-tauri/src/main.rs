@@ -2,7 +2,9 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 mod config;
+mod relay;
 mod server;
+mod sessions;
 
 use config::{Config, MAX_SIZE, MIN_SIZE};
 use server::{Presence, PresenceState, PresenceStore, Update};
@@ -132,10 +134,8 @@ fn on_menu(app: &AppHandle, event: MenuEvent) {
                     let update = Update {
                         state: Some(state),
                         intensity: Some(0.7),
-                        amplitude: None,
-                        theme: None,
                         label: Some(format!("preset · {name}")),
-                        heartbeat: false,
+                        ..Update::default()
                     };
                     if let Some(p) = app.state::<PresenceStore>().apply(update, true) {
                         server::emit(app, &p);
@@ -270,6 +270,7 @@ fn main() {
                 }
             });
 
+            tauri::async_runtime::spawn(relay::run(handle.clone()));
             tauri::async_runtime::spawn(server::run(handle, port, idle_timeout));
             Ok(())
         })

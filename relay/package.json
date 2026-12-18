@@ -1,0 +1,12 @@
+{
+  "name": "aether-relay",
+  "private": true,
+  "type": "module",
+  "description": "Cloudflare Worker that relays Claude presence from any session to AETHER",
+  "scripts": {
+    "build": "node build-client.mjs",
+    "dev": "node build-client.mjs && npx wrangler@4 dev",
+    "deploy": "node build-client.mjs && npx wrangler@4 deploy",
+    "test": "node --test test/*.test.mjs"
+  }
+}

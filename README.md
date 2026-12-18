@@ -39,11 +39,12 @@ curl -X POST http://127.0.0.1:9420/state -H 'Content-Type: application/json' \
 curl http://127.0.0.1:9420/state
 ```
 
-- `state` (required on POST): idle | listening | thinking | executing | speaking | error
+- `state`: idle | listening | thinking | executing | speaking | error (a POST needs `state`, `body` or `gesture`)
 - `intensity` 0–1: node count, filament radius, harmonic complexity
 - `amplitude` 0–1: live modulation (TTS RMS, token rate). Without a stream, speaking/listening synthesize a cadence.
 - `theme`: `default` | `monochrome`
 - `label`: shown under the lattice on hover, fades after 2 s
+- `body`, `gesture`, `words` (v0.2): posture dials, one-shot motions and drifting thought words. See [docs/BODY-LANGUAGE.md](docs/BODY-LANGUAGE.md).
 
 `ws://127.0.0.1:9420/ws` takes the same JSON at up to 60 Hz; `state` may be omitted to stream amplitude only;
 `{"heartbeat":true}` holds the current state. Any non-idle state reverts to idle after 15 s without a message.
@@ -65,6 +66,21 @@ Requests carrying a non-local browser `Origin` are refused (403), so web pages c
 While a turn is running, the hook keeps a detached `scripts/aether-heartbeat.mjs` sending
 `{"heartbeat":true}` over the WebSocket every 5 s, so long thinking doesn't trip the 15 s idle timeout.
 It exits when the turn ends, after 10 min with no hook event, or when AETHER can't be reached.
+**Body language (v0.2).** Each event also carries posture (focus, tempo, tension, depth, confidence, lean, domain)
+worked out from the rhythm of recent tool calls, plus a gesture such as `scan` for a search or `ripple` for an edit.
+The heartbeat tails the local transcript and sends a few key terms from each new thought, so you can watch
+what Claude is thinking about. The full vocabulary is in [docs/BODY-LANGUAGE.md](docs/BODY-LANGUAGE.md).
+
+**Movement language (v0.3).** The lattice is now a living flock (cohesion, alignment, separation) drawn
+toward shapes that twelve verbs describe: rest, hold, coalesce, explore, deduce, probe, follow, grow, lead,
+weave, evolve and scatter. Tool calls and reasoning choose the verb, and work running in parallel splits off
+as separate voices. See [docs/MOVEMENT-LANGUAGE.md](docs/MOVEMENT-LANGUAGE.md).
+
+**Every session (v0.4).** Cloud sessions, such as the cloud threads of a Claude project, reach AETHER
+through a small relay on Cloudflare's free plan. A watcher in the cloud container reads the session's
+transcript and publishes only derived signals; AETHER keeps one outbound connection to the relay. One
+session leads the body and the others orbit it as voices. See [docs/RELAY.md](docs/RELAY.md).
+
 If AETHER isn't running, the hook does nothing and always exits 0, so it never slows or breaks Claude.
 
 To enable it, add a hook entry per event to `~/.claude/settings.json` (merge with any hooks you have),

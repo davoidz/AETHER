@@ -1,6 +1,16 @@
 import * as THREE from "three";
 import { STATE_PARAMS, themed, type FieldParams, type PresenceState, type ThemeName } from "../types";
 import { LatticeField } from "./LatticeField";
+import type { Activity } from "./motion/Flock";
+import {
+  applyBody,
+  gestureFrame,
+  liveGestures,
+  NEUTRAL_BODY,
+  type ActiveGesture,
+  type BodyDials,
+  type GestureName,
+} from "./body";
 import { haloFragment, haloVertex } from "./shaders";
 
 const FOV = 35;
@@ -31,9 +41,14 @@ export interface Target {
   state: PresenceState;
   intensity: number;
   theme: ThemeName;
+  body: BodyDials;
 }
 
-function targetParams({ state, intensity, theme }: Target): FieldParams {
+function targetParams(t: Target): FieldParams {
+  return applyBody(stateParams(t), t.body);
+}
+
+function stateParams({ state, intensity, theme }: Target): FieldParams {
   const s = STATE_PARAMS[state];
   const c = themed(state, theme);
   const k = Math.min(1, Math.max(0, intensity));
@@ -66,10 +81,14 @@ export class SceneManager {
   private readonly cur = new Float32Array(DIM);
   private readonly vel = new Float32Array(DIM);
   private readonly tgt = new Float32Array(DIM);
-  private readonly live: FieldParams = { ...targetParams({ state: "idle", intensity: 0.5, theme: "default" }) };
+  private readonly live: FieldParams = {
+    ...targetParams({ state: "idle", intensity: 0.5, theme: "default", body: NEUTRAL_BODY }),
+  };
   private omega = 10;
 
-  private target: Target = { state: "idle", intensity: 0.5, theme: "default" };
+  private target: Target = { state: "idle", intensity: 0.5, theme: "default", body: NEUTRAL_BODY };
+  private gestures: ActiveGesture[] = [];
+  private activities: readonly Activity[] = [];
   private ampTarget = 0;
   private ampSmoothed = 0;
   private lastAmpAt = -1e9;
@@ -135,7 +154,8 @@ export class SceneManager {
 
   get isActive() {
     const s = this.target.state;
-    return s === "thinking" || s === "speaking" || s === "listening" || s === "executing";
+    // the flock is always alive, so only a truly idle, resting body drops to 30 fps
+    return s !== "idle" || this.target.body.mind !== "rest" || this.activities.length > 0;
   }
 
   get state(): PresenceState {
@@ -151,6 +171,23 @@ export class SceneManager {
       this.omega = next.state === "executing" || next.state === "error" ? 13 : 9;
     }
     pack(targetParams(this.target), this.tgt);
+    if (next.body) this.field.flock.setActivity(this.target.body.mind, this.activities);
+  }
+
+  get body(): BodyDials {
+    return this.target.body;
+  }
+
+  /** v0.3: the things being done at once besides thinking; each may become its own voice. */
+  setActivities(activities: readonly Activity[]) {
+    this.activities = activities;
+    this.field.flock.setActivity(this.target.body.mind, activities);
+  }
+
+  /** Play a one-shot gesture on top of whatever the field is doing. */
+  gesture(name: GestureName) {
+    const t = this.now();
+    this.gestures = [...liveGestures(this.gestures, t), { name, start: t, seed: Math.random() }];
   }
 
   setAmplitude(a: number) {
@@ -185,7 +222,7 @@ export class SceneManager {
       this.raf = requestAnimationFrame(loop);
       // adaptive frame rate: 30 fps idle/error, 60 fps when active
       const settled = this.springEnergy() < 1e-4;
-      const minInterval = this.isActive || !settled ? 1000 / 61 : 1000 / 31;
+      const minInterval = this.isActive || !settled || this.gestures.length > 0 ? 1000 / 61 : 1000 / 31;
       if (ts - this.lastFrame < minInterval) return;
       this.lastFrame = ts;
       this.tick();
@@ -244,12 +281,15 @@ export class SceneManager {
     const since = t - this.stateEnteredAt;
     const jitter = this.target.state === "error" ? Math.exp(-since * 2.5) * Math.abs(Math.sin(since * 22)) : 0;
 
-    this.field.update({ p: this.live, time: t, amplitude: this.ampSmoothed, jitter }, dt);
+    this.gestures = liveGestures(this.gestures, t);
+    const g = gestureFrame(this.gestures, t);
+    this.field.update({ p: this.live, time: t, amplitude: this.ampSmoothed, jitter: Math.max(jitter, g.flinch.amp), gestures: g, effort: this.target.body }, dt);
 
     const hu = this.halo.material.uniforms;
     (hu.uColor.value as THREE.Color).setRGB(this.live.color[0], this.live.color[1], this.live.color[2]);
     hu.uStrength.value = this.live.haloStrength;
-    hu.uRing.value = this.live.ring * (0.6 + 0.4 * this.ampSmoothed);
+    hu.uRing.value = Math.max(this.live.ring * (0.6 + 0.4 * this.ampSmoothed), g.bloom.amp);
+    hu.uStrength.value = this.live.haloStrength * (1 + 0.5 * g.bloom.amp + 0.3 * g.spark.amp);
     hu.uRadius.value = (this.live.radius * 1.02) / VIEW_HALF;
 
     this.renderer.render(this.scene, this.camera);

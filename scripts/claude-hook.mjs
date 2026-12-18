@@ -1,23 +1,25 @@
 #!/usr/bin/env node
 // Claude Code hook -> AETHER presence window.
-// Reads the hook payload on stdin and POSTs a matching state to the local
-// AETHER API. Never blocks Claude: any failure (app not running, bad input)
-// exits 0 silently, and requests time out after a short delay.
+// Reads the hook payload on stdin and sends a matching state to AETHER: the local
+// app, or the cloud relay when one is configured (see aether-transport.mjs). Never
+// blocks Claude: any failure (app not running, bad input) exits 0 silently, and
+// requests time out after a short delay. aether-watch.mjs reuses respond() for
+// sessions without hooks.
 //
 // Register in ~/.claude/settings.json for: UserPromptSubmit, PreToolUse,
 // PostToolUse, PostToolUseFailure, Notification, Stop, StopFailure, SessionEnd.
 
 import { spawn } from "node:child_process";
-import { rmSync, writeFileSync } from "node:fs";
+import { rmSync, statSync, writeFileSync } from "node:fs";
+import { resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { BUSY_FILE, heartbeatRunning } from "./aether-heartbeat.mjs";
+import { makeTransport } from "./aether-transport.mjs";
+import { bodyFrom, emptySignals, gestureFor, loadSignals, mindFor, record, saveSignals, voicesFrom } from "./claude-signals.mjs";
 
 const HEARTBEAT_SCRIPT = fileURLToPath(new URL("./aether-heartbeat.mjs", import.meta.url));
 const END_EVENTS = new Set(["Stop", "StopFailure", "SessionEnd"]);
 
-const PORT = Number(process.env.AETHER_PORT || 9420);
-const STATE_URL = `http://127.0.0.1:${PORT}/state`;
-const TIMEOUT_MS = 600;
 const SPEAK_MS = 2500;
 const LABEL_MAX = 48;
 
@@ -78,23 +80,6 @@ export function stateFor(payload) {
   }
 }
 
-async function post(body) {
-  const ctrl = new AbortController();
-  const timer = setTimeout(() => ctrl.abort(), TIMEOUT_MS);
-  try {
-    await fetch(STATE_URL, {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify(body),
-      signal: ctrl.signal,
-    });
-  } catch {
-    // AETHER not running or slow: ignore, never disturb Claude.
-  } finally {
-    clearTimeout(timer);
-  }
-}
-
 async function readStdin() {
   let data = "";
   for await (const chunk of process.stdin) data += chunk;
@@ -121,6 +106,52 @@ function trackBusy(event) {
   }
 }
 
+const REST_BODY = { tempo: 0.15, tension: 0, focus: 0.5, depth: 0.25, lean: 0, domain: "none" };
+
+function sizeOf(path) {
+  try {
+    return path ? statSync(path).size : 0;
+  } catch {
+    return 0;
+  }
+}
+
+/** v0.2: fold the event into the rhythm state and add body / gesture to the first payload. */
+function withBodyLanguage(payload, sends) {
+  if (sends.length === 0) return sends;
+  const event = payload.hook_event_name;
+  const loaded = loadSignals();
+  const before = loaded ?? emptySignals();
+  const after = record(before, payload, Date.now(), sizeOf(payload.transcript_path));
+  if (loaded) saveSignals(after); // unreadable state: show this event, but don't overwrite the rhythm
+  const gesture = gestureFor(payload, before);
+  const body = END_EVENTS.has(event)
+    ? REST_BODY
+    : { ...bodyFrom(after), ...(event === "UserPromptSubmit" ? { depth: 0.2 } : {}) };
+  const mind = mindFor(event);
+  const voices = END_EVENTS.has(event) ? [] : voicesFrom(after);
+  const [first, ...rest] = sends;
+  return [{ ...first, body: mind ? { ...body, mind } : body, voices, ...(gesture ? { gesture } : {}) }, ...rest];
+}
+
+/** The payloads (in order, some with a delay) that express one hook event. */
+export function respond(payload) {
+  const sends = stateFor(payload);
+  try {
+    return withBodyLanguage(payload, sends);
+  } catch {
+    return sends; // body language is an extra: fall back to plain states
+  }
+}
+
+/** Sends payloads in order, honouring each one's delay. */
+export async function deliver(sends, send) {
+  for (const { delay, ...body } of sends) {
+    if (delay) await new Promise((r) => setTimeout(r, delay));
+    await send(body);
+  }
+}
+
 async function main() {
   let payload;
   try {
@@ -128,11 +159,10 @@ async function main() {
   } catch {
     return;
   }
-  trackBusy(payload.hook_event_name);
-  for (const { delay, ...body } of stateFor(payload)) {
-    if (delay) await new Promise((r) => setTimeout(r, delay));
-    await post(body);
-  }
+  const transport = makeTransport();
+  if (transport.mode === "local") trackBusy(payload.hook_event_name); // the heartbeat talks to the local app
+  await deliver(respond(payload), (body) => transport.send(body, payload.session_id));
 }
 
-main().finally(() => process.exit(0));
+const invokedDirectly = process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.url);
+if (invokedDirectly) main().finally(() => process.exit(0));
