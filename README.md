@@ -81,6 +81,10 @@ through a small relay on Cloudflare's free plan. A watcher in the cloud containe
 transcript and publishes only derived signals; AETHER keeps one outbound connection to the relay. One
 session leads the body and the others orbit it as voices. See [docs/RELAY.md](docs/RELAY.md).
 
+**Chats too (v0.5).** Regular Claude chats on claude.ai and in the Claude apps have no hooks, so the
+relay also serves a remote MCP connector with one tool, `aether_pulse`, that the chat calls to report
+what kind of moment it is in. See [docs/CHATS.md](docs/CHATS.md).
+
 If AETHER isn't running, the hook does nothing and always exits 0, so it never slows or breaks Claude.
 
 To enable it, add a hook entry per event to `~/.claude/settings.json` (merge with any hooks you have),
